@@ -154,7 +154,7 @@ PYVER="${PYTHON_VERSION:-3.15.2}"
 PY_CERT_ID="hugo@python.org"
 PY_OIDC_ISSUER="https://github.com/login/oauth"
 
-PGVER="${PGVECTOR_VERSION:-0.8.2}"
+PGVER="${PGVECTOR_VERSION:-0.8.7}"
 HADOLINT_VERSION="${HADOLINT_VERSION:-v2.15.1}"
 GOMPLATE_VERSION="${GOMPLATE_VERSION:-v5.3.1}"
 # age, age-keygen and age-plugin-batchpass all live in the ONE module
@@ -164,7 +164,7 @@ GOMPLATE_VERSION="${GOMPLATE_VERSION:-v5.3.1}"
 # same reason gomplate is: a floating age would silently change the agent's
 # crypto under an unchanged :latest layer tag. @latest currently resolves to
 # v1.3.2, so pinning it changes nothing today.
-AGE_VERSION="${AGE_VERSION:-v1.3.2}"
+AGE_VERSION="${AGE_VERSION:-v1.4.0}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 
 # Ansible validation environment. Pinned rather than floating: the agent uses
@@ -189,10 +189,10 @@ BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 # staged payload in compose_server) does not search. Dropping it costs 51MB and
 # that one stub; the collections the agent actually gets are the two baked
 # below.
-ANSIBLE_CORE_VERSION="${ANSIBLE_CORE_VERSION:-2.22.0}"
+ANSIBLE_CORE_VERSION="${ANSIBLE_CORE_VERSION:-2.22.1}"
 ANSIBLE_LINT_VERSION="${ANSIBLE_LINT_VERSION:-26.11.0}"
 ANSIBLE_POSIX_VERSION="${ANSIBLE_POSIX_VERSION:-2.2.2}"
-ANSIBLE_COMMUNITY_GENERAL_VERSION="${ANSIBLE_COMMUNITY_GENERAL_VERSION:-14.0.0}"
+ANSIBLE_COMMUNITY_GENERAL_VERSION="${ANSIBLE_COMMUNITY_GENERAL_VERSION:-14.1.0}"
 
 # ---------------------------------------------------------------------------
 # Per-generation constants.
