@@ -23,7 +23,7 @@ resolve_version() {
 
     if [ -z "$LATEST_VERSION" ]; then
       warn "Could not fetch dynamic tags. Falling back to core engine default..."
-      LATEST_VERSION="0.22.0"
+      LATEST_VERSION="0.22.1"
     else
       ok "Found current production release layer version: ${LATEST_VERSION}"
     fi

@@ -1,5 +1,5 @@
 # Stage 1: Build the aerc and goimapnotify binaries
-FROM docker.io/golang:1.25-trixie AS builder
+FROM docker.io/golang:1.27-trixie AS builder
 
 # Force apt-get to run completely silently without waiting for user input
 ENV DEBIAN_FRONTEND=noninteractive
