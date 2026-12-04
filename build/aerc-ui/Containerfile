@@ -35,11 +35,41 @@ RUN patch -p1 < /tmp/0001-reply-forward-fix.patch || true
 RUN make && make install PREFIX=~/.local
 
 # Build goimapnotify as the same user
-RUN go install gitlab.com/shackra/goimapnotify/cmd/goimapnotify@2.5.6 \
+RUN go install gitlab.com/shackra/goimapnotify/cmd/goimapnotify@2.6.0 \
     && go install github.com/ferdinandyb/caeml@latest
 
-# Stage 2: Final image
-FROM docker.io/debian:latest
+# Stage 2: Build Sequoia tools with OpenSSL 3.5+ backend for RFC 9980 PQC
+FROM docker.io/rust:1-trixie AS sequoia-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        capnproto \
+        pkg-config \
+        libssl-dev \
+        libsqlite3-dev \
+        libbz2-dev \
+        clang \
+        make
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --no-default-features --features crypto-openssl \
+        sequoia-sq \
+        sequoia-chameleon-gnupg
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --force --no-default-features \
+        --features cli,cliv,sequoia-openpgp/compression,sequoia-openpgp/crypto-openssl \
+        sequoia-sop
+
+# Stage 3: Final image (pinned to trixie to match builder OpenSSL ABI)
+FROM docker.io/debian:trixie
 
 # ARGs for the UID and GID of the host user to avoid ownership issues
 ARG HOST_UID
@@ -77,11 +107,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         bat \
         fd-find \
         fzf \
+        gpg-agent \
         pinentry-curses \
-        gpg-from-sq \
-        sq \
-        sqop \
         gopass \
+        libssl3t64 \
+        libsqlite3-0 \
+        libbz2-1.0 \
         gopass-archive-keyring \
         isync \
         khard \
@@ -100,6 +131,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && useradd --create-home --shell /bin/bash -u ${HOST_UID} -g ${HOST_GID} aerc \
     && passwd --delete aerc \
     && mkdir -p /home/aerc/.local/state
+
+# Copy OpenSSL-backed Sequoia binaries and symlink gpg/gpgv
+COPY --from=sequoia-builder /usr/local/cargo/bin/sq /usr/local/bin/sq
+COPY --from=sequoia-builder /usr/local/cargo/bin/gpg-sq /usr/local/bin/gpg-sq
+COPY --from=sequoia-builder /usr/local/cargo/bin/gpgv-sq /usr/local/bin/gpgv-sq
+COPY --from=sequoia-builder /usr/local/cargo/bin/sqop /usr/local/bin/sqop
+COPY --from=sequoia-builder /usr/local/cargo/bin/sqopv /usr/local/bin/sqopv
+RUN ln -sf /usr/local/bin/gpg-sq /usr/local/bin/gpg \
+    && ln -sf /usr/local/bin/gpgv-sq /usr/local/bin/gpgv
 
 # Install Neovim from local .deb
 COPY build/neovim/nvim-linux-x86_64.deb /tmp/nvim-linux-x86_64.deb
