@@ -4,7 +4,7 @@ services:
     extends:
       file: ../_common/app.yml
       service: app
-    image: docker.io/smallstep/step-ca
+    image: registry.${DOMAIN}/library/smallstep/step-ca:latest
     container_name: stepca
     read_only: true
     cap_add:
@@ -13,7 +13,7 @@ services:
     ports:
       - 9000:9000
     volumes:
-      - /opt/appdata/stepca:/home/step:rw
+      - /opt/appdata/stepca-pq:/home/step:rw
 
   stepca-rsa:
     extends:
@@ -29,4 +29,20 @@ services:
       - 9001:9001
     volumes:
       - /opt/appdata/stepca-rsa:/home/step:rw
+    restart: unless-stopped
+
+  stepca-ecc:
+    extends:
+      file: ../_common/app.yml
+      service: app
+    image: registry.${DOMAIN}/library/smallstep/step-ca:latest
+    container_name: stepca-ecc
+    read_only: true
+    cap_add:
+      - NET_BIND_SERVICE
+    user: 2006:2006
+    ports:
+      - 9003:9003
+    volumes:
+      - /opt/appdata/stepca-ecc:/home/step:rw
     restart: unless-stopped

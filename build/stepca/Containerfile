@@ -1,0 +1,41 @@
+FROM golang:alpine AS builder
+
+RUN apk add --no-cache curl git make libcap
+
+WORKDIR /src/certificates
+RUN git clone --depth 1 https://github.com/smallstep/certificates.git . && \
+    make V=1 bin/step-ca && \
+    setcap CAP_NET_BIND_SERVICE=+eip bin/step-ca
+
+WORKDIR /src/cli
+RUN git clone --depth 1 https://github.com/smallstep/cli.git . && \
+    make V=1 bin/step
+
+FROM docker.io/smallstep/step-kms-plugin-cloud:latest AS kms
+FROM alpine:latest
+
+USER root
+RUN apk upgrade --no-cache && \
+    apk add --no-cache bash curl tzdata jq libcap && \
+    addgroup -g 2006 step && \
+    adduser -D -u 2006 -G step -h /home/step step
+
+COPY --from=builder /src/certificates/bin/step-ca /usr/local/bin/step-ca
+COPY --from=builder /src/cli/bin/step /usr/local/bin/step
+COPY --from=kms /usr/local/bin/step-kms-plugin /usr/local/bin/step-kms-plugin
+COPY --from=builder /src/certificates/docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+USER step
+
+ENV STEP="/home/step"
+ENV STEPPATH="/home/step"
+ENV CONFIGPATH="/home/step/config/ca.json"
+ENV PWDPATH="/home/step/secrets/password"
+
+VOLUME ["/home/step"]
+STOPSIGNAL SIGTERM
+HEALTHCHECK CMD step ca health 2>/dev/null | grep "^ok" >/dev/null
+
+ENTRYPOINT ["/bin/bash", "/entrypoint.sh"]
+CMD ["/usr/local/bin/step-ca", "--password-file", "/home/step/secrets/password", "/home/step/config/ca.json"]

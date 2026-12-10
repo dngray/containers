@@ -32,6 +32,21 @@ docker-tang-build:
 docker-music-build:
     ./compose/manage-compose.sh music-build
 
+# Build custom Post-Quantum Step-CA + Step CLI image from master
+[group('docker')]
+docker-stepca-build:
+    ./apps/stepca/stepca.sh build
+
+# Push custom Post-Quantum Step-CA image to container registry
+[group('docker')]
+docker-stepca-publish:
+    ./apps/stepca/stepca.sh publish
+
+# Remove local Step-CA build imagery
+[group('docker')]
+docker-stepca-clean:
+    ./apps/stepca/stepca.sh clean
+
 # Show all running containers, images, and networks
 [group('docker')]
 docker-list:
