@@ -26,6 +26,8 @@ services:
       - ./data/traefik.yml:/etc/traefik/traefik.yml
       - ./data/conf.d:/etc/traefik/conf.d:ro
       - /opt/appdata/traefik/acme.json:/etc/acme/acme.json:rw
+      - /opt/appdata/traefik/acme-ecc.json:/etc/acme/acme-ecc.json:rw
+      - /opt/appdata/traefik/acme-rsa.json:/etc/acme/acme-rsa.json:rw
       - /opt/appdata/traefik/certs:/etc/traefik/certs:ro
     networks:
       - traefik
