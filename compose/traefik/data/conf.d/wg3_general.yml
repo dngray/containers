@@ -30,7 +30,7 @@ http:
         - hsts-headers@file
         - secure-headers@file
       tls:
-        certResolver: stepca
+        certResolver: stepca-ecc
       service: vaultwarden@file
     beets-secure:
       rule: Host(`beets.{{ env "domain" }}`)
