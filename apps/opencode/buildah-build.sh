@@ -25,9 +25,9 @@
 #                                   build_rusttools)
 #   gobin         latest            Go CLI tools (yq, gomplate, age) + hadolint release binary
 #   uvbin         latest            uv / uvx binaries on a scratch rootfs
-#   mcp           latest            Python agent toolchain (ruff, ty) + MCP/LSP
+#   mcp           <PYVER>           Python agent toolchain (ruff, ty) + MCP/LSP
 #                                   tools payload in /home/opencode/.local
-#   ansible       latest            pinned uv-managed ansible-core + Galaxy
+#   ansible       <PYVER>           pinned uv-managed ansible-core + Galaxy
 #                                   collections, staged in /ansible-layer
 #   devtools      latest            agent validation/debug toolchain, merged from
 #                                   the layer's own /usr,/etc,/var
@@ -96,7 +96,7 @@
 #   OPTIONAL  LATEST_VERSION, HOST_UID, HOST_GID (lib/cli.sh), STACK, SRC,
 #             TAIL, OPENCODE_API (v1 | v2, default v1), BUILD_JOBS (parallelism,
 #             default nproc),
-#             PYTHON_VERSION (default 3.15.0), PGVECTOR_VERSION (default 0.8.2),
+#             PYTHON_VERSION (default 3.15.3), PGVECTOR_VERSION (default 0.8.2),
 #             HADOLINT_VERSION (default v2.15.1), GOMPLATE_VERSION (default
 #             v5.2.0), AGE_VERSION (default v1.3.2, covers age + age-keygen +
 #             age-plugin-batchpass), NO_PUSH=1 (commit locally without push),
@@ -263,9 +263,22 @@ PGA_IMG="${NS}/pgassets:${PGVER}"
 RUST_IMG="${NS}/rusttools:latest"
 GOBIN_IMG="${NS}/gobin:latest"
 UVBIN_IMG="${NS}/uvbin:latest"
-MCP_IMG="${NS}/mcp:latest"
+# mcp and ansible are tagged by PYVER, not :latest, because their whole payload
+# is bound to one interpreter: uv tool venvs hardcode /opt/python-<PYVER> as
+# their base and `uv pip install --system` writes into that tree's
+# site-packages/bin. With a :latest tag a PYVER bump silently reused the old
+# layer, so the finals merged a foreign python's fragments (binary +
+# site-packages, no stdlib) over the new pydex and every venv died with
+# "ModuleNotFoundError: No module named 'encodings'" at runtime.
+# The tag only protects a bump that changes it: `ensure()` reuses any locally
+# present image and `opencode-clean` deliberately keeps the layer catalog, so a
+# layer built against another python can still outlive the bump. compose_server
+# therefore calls require_payload() before merging either of these -- that is
+# what turns the remaining case into a named cause instead of a smoke test
+# failing with "ruff: command not found".
+MCP_IMG="${NS}/mcp:${PYVER}"
 DEVTOOLS_IMG="${NS}/devtools:latest"
-ANSIBLE_IMG="${NS}/ansible:latest"
+ANSIBLE_IMG="${NS}/ansible:${PYVER}"
 OC_SRC_IMG="${NS}/ocbin-source:${RESOLVED_HASH}"
 OC_BIN_IMG="${NS}/ocbin-binary:${RESOLVED_HASH}"
 SERVER_IMG="${NS}/opencode-server"
@@ -327,6 +340,10 @@ img_exists() {
 # Description: idempotent layer build+push. If <image> is already present
 #   locally it is reused; otherwise the matching build_<layer_name> function
 #   runs and the result is pushed to the registry (unless NO_PUSH=1).
+#   Reuse is by TAG ONLY: a stale local image is trusted whatever its contents,
+#   and nothing prunes the layer catalog (opencode-clean keeps it), so a layer
+#   can outlive the change that invalidated it. That is why compose_server
+#   calls require_payload() on the version-bound layers before merging.
 # Args:
 #   $1  layer_name (string): basename selecting build_${layer_name}()
 #   $2  image (string): fully-qualified image name to commit/push
@@ -505,10 +522,16 @@ build_base() {
       python3 python3-venv
     ln -sf \"\$(command -v fdfind)\" /usr/local/bin/fd
   "
-  buildah copy "$container" "${REPO_ROOT}/build/opencode/roots.pem" /usr/local/share/ca-certificates/roots.crt
+  buildah copy "$container" "${REPO_ROOT}/build/opencode/roots" /usr/local/share/ca-certificates/custom-roots
   buildah run "$container" -- bash -ec '
-    chmod 644 /usr/local/share/ca-certificates/roots.crt && update-ca-certificates
+    set -e
+    for f in /usr/local/share/ca-certificates/custom-roots/*.pem; do
+      [ -e "$f" ] && mv "$f" "${f%.pem}.crt"
+    done
+    chmod -R a+rX /usr/local/share/ca-certificates/custom-roots
+    update-ca-certificates
   '
+
   buildah config --env CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt "$container"
   buildah config --env SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt "$container"
   buildah config --env HOME=/home/opencode "$container"
@@ -546,9 +569,14 @@ build_tui_base() {
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl coreutils jq git
   "
-  buildah copy "$container" "${REPO_ROOT}/build/opencode/roots.pem" /usr/local/share/ca-certificates/roots.crt
+  buildah copy "$container" "${REPO_ROOT}/build/opencode/roots" /usr/local/share/ca-certificates/custom-roots
   buildah run "$container" -- bash -ec '
-    chmod 644 /usr/local/share/ca-certificates/roots.crt && update-ca-certificates
+    set -e
+    for f in /usr/local/share/ca-certificates/custom-roots/*.pem; do
+      [ -e "$f" ] && mv "$f" "${f%.pem}.crt"
+    done
+    chmod -R a+rX /usr/local/share/ca-certificates/custom-roots
+    update-ca-certificates
   '
   buildah config --env CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt "$container"
   buildah config --env SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt "$container"
@@ -1223,8 +1251,9 @@ build_uvbin() {
 #   MCP_IMG (string): image name committed when complete
 # Outputs:
 #   Commits ${MCP_IMG} with the populated /home/opencode/.local plus a staged
-#   /mcp-layer/opt (ruff/ty binaries + their dist-info) that compose_server
-#   contents-merges over the pydex /opt the finals already carry.
+#   /mcp-layer/opt/python-${PYVER} payload: the two CLIs (bin/ruff, bin/ty) and
+#   their packages + dist-info, which compose_server contents-merges over the
+#   identical pydex /opt the finals already carry.
 # ---------------------------------------------------------------------------
 build_mcp() {
   local uv_container container
@@ -1284,14 +1313,33 @@ build_mcp() {
   '
   buildah run "$container" -- bash -ec "
     set -e
-    mkdir -p /mcp-layer/opt/python-${PYVER}/lib/python${PYVER%.*}
+    mkdir -p /mcp-layer/opt/python-${PYVER}/lib/python${PYVER%.*} \
+      /mcp-layer/opt/python-${PYVER}/bin
     # ruff and ty are installed into the pydex python (see the install run), so
-    # their binaries land in the bin dir staged here and travel with the
-    # payload the same way the ansible layer's site-packages do. Left
-    # root-owned to match the /opt pydex already puts in the finals; the chown
-    # above covers /home/opencode only.
-    cp -a /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages /mcp-layer/opt/python-${PYVER}/lib/python${PYVER%.*}/
-    cp -a /opt/python-${PYVER}/bin /mcp-layer/opt/python-${PYVER}/
+    # their packages, dist-info and binaries are all under the one interpreter
+    # tree staged here. Left root-owned to match the /opt pydex already puts in
+    # the finals; the chown above covers /home/opencode only.
+    # ONLY the two packages and their dist-info, never site-packages/ whole: a
+    # whole-tree copy is a second copy of the pydex site-packages this layer
+    # already carries FROM pydex, and the only entries it adds over the finals'
+    # identical tree are ruff/ and ty/. The dist-info is not cosmetic --
+    # 'python3 -m ruff' locates the executable through the package's
+    # ruff._find_ruff, and 'import ruff' / 'import ty' are what metadata probes
+    # and editors look for. A binary-only payload leaves both broken while
+    # 'ruff --version' still passes.
+    cp -a \
+      /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages/ruff \
+      /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages/ruff-*.dist-info \
+      /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages/ty \
+      /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages/ty-*.dist-info \
+      /mcp-layer/opt/python-${PYVER}/lib/python${PYVER%.*}/
+    # ONLY the two CLIs, not the whole bin dir. Staging all of bin also shipped
+    # python3.15, pip, idle3 and the config scripts, which is what let a layer
+    # tagged for one PYVER leave a foreign interpreter in the finals after a
+    # bump -- an executable whose stdlib was not there. With the payload
+    # narrowed, a drifted layer cannot ship an interpreter at all;
+    # require_payload() in compose_server is what names it before the merge.
+    cp -a /opt/python-${PYVER}/bin/ruff /opt/python-${PYVER}/bin/ty /mcp-layer/opt/python-${PYVER}/bin/
   "
   buildah commit --rm "$container" "${MCP_IMG}"
 }
@@ -1370,7 +1418,10 @@ build_devtools() {
 #   Staged at /ansible-layer so compose_server can cherry-pick it the same way
 #   it does for the mcp layer: /ansible-layer/home/opencode for the tool env and
 #   the collections, /ansible-layer/opt for ansible-core's site-packages and
-#   the CLI scripts.
+#   the CLI scripts. Unlike mcp, the /opt half IS the whole site-packages --
+#   ansible-core and its closure are not in pydex, so there is nothing to
+#   narrow against -- which is why compose's drift guard only checks that the
+#   ansible CLIs for this PYVER are present.
 # Args:
 #   None
 # Globals:
@@ -1482,9 +1533,15 @@ build_ansible() {
     # it -- staging the whole interpreter instead would triple the layer.
     # Left root-owned on purpose, matching the /opt pydex already put there; the
     # chown below is for the /home/opencode payload only.
-    mkdir -p /ansible-layer/opt/python-${PYVER}/lib/python${PYVER%.*}
+    # ONLY the ansible CLIs are staged out of bin, never bin/ wholesale: the
+    # latter also drags python3.15, pip and the interpreter's other scripts into
+    # every final, which is how a layer tagged for one PYVER could leave a
+    # foreign python (with no stdlib) in an image whose pydex had moved on. The
+    # pydex merge already supplies the interpreter itself.
+    mkdir -p /ansible-layer/opt/python-${PYVER}/lib/python${PYVER%.*} \
+      /ansible-layer/opt/python-${PYVER}/bin
     cp -a /opt/python-${PYVER}/lib/python${PYVER%.*}/site-packages /ansible-layer/opt/python-${PYVER}/lib/python${PYVER%.*}/
-    cp -a /opt/python-${PYVER}/bin /ansible-layer/opt/python-${PYVER}/
+    cp -a /opt/python-${PYVER}/bin/ansible* /ansible-layer/opt/python-${PYVER}/bin/
     # cp -a preserves ownership, so the staged payload is only uid-owned if it
     # is chowned first -- including .ansible, which the root Galaxy run above
     # created after the install run already finished.
@@ -1528,23 +1585,62 @@ merge_payload() {
 }
 
 # ---------------------------------------------------------------------------
+# require_payload(<layer_image>, <payload_path>...)
+#
+# Description: asserts that a version-bound layer image carries the payload
+#   paths compose is about to merge, and names the cause and the fix when it
+#   does not. ensure() reuses any locally present image by tag and
+#   opencode-clean deliberately keeps the layer catalog, so a layer built
+#   against a different python (or against an intermediate revision of this
+#   script) can survive a PYVER bump with a tag that still looks correct. Its
+#   payload then sits under a /opt/python-* the finals never resolve to, and
+#   the only symptom is the flow failing later with a bare "command not found".
+#   Checking here costs one throwaway container per layer and says why.
+# Args:
+#   $1  layer_image (string): image that must carry the payload
+#   $2.. payload_paths (string): rootfs paths that must exist in it
+# Globals:
+#   PYVER (string): the python this build expects, named in the message
+# Returns:
+#   Exits 1 after printing the remediation when any path is missing
+# ---------------------------------------------------------------------------
+require_payload() {
+  local image="$1" path missing="" container rootfs
+  shift
+  container=$(buildah from "$image")
+  rootfs=$(buildah mount "$container")
+  for path in "$@"; do
+    [ -e "${rootfs}${path}" ] || missing="${missing} ${path}"
+  done
+  buildah umount "$container" >/dev/null 2>&1 || true
+  buildah rm "$container" >/dev/null 2>&1 || true
+  if [ -n "$missing" ]; then
+    error "Layer ${image} is missing:${missing}"
+    error "It was built for a different python (this build wants ${PYVER})."
+    error "Purge the stale layer and rebuild the catalog:"
+    error "  podman rmi ${image} && just opencode-layers"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # compose_server(<stack>, <src>, <tail>)
 #
 # Description: assembles the opencode-server image by picking layers per
-#   the variant. full picks pydex (python PATH prefix), pgassets, rusttools;
-#   basic starts from base. Both merge ocbin, uvbin, gobin, mcp and devtools,
-#   bake the opencode.json (lean_ctx only for full), normalise /home/opencode
-#   ownership (chown HOST_UID:0, then chmod g=u), and set user/workdir/
-#   entrypoint before committing. tail controls the local tag: empty ->
-#   latest + <version>,
-#   otherwise a distinct <tail> + <tail>-<version>.
+#   the variant. Every variant builds FROM pydex (so the image has exactly one
+#   python, and its bin dir is the PATH prefix); full additionally picks
+#   pgassets and rusttools. Both merge ocbin, uvbin, gobin, mcp, ansible and
+#   devtools, bake the opencode.json (lean_ctx only for full), normalise
+#   /home/opencode ownership (chown HOST_UID:0, then chmod g=u), and set
+#   user/workdir/entrypoint before committing. tail controls the local tag:
+#   empty -> latest + <version>, otherwise a distinct <tail> + <tail>-<version>.
 # Args:
 #   $1  stack (string): "full" or "basic"
 #   $2  src (string): "source" or "binary"
 #   $3  tail (string): "" (default variant) or a suffix like "basic",
 #       "full-binary", "basic-binary"
 # Globals:
-#   PYVER (string): /opt/python-<PYVER> PATH prefix for full stacks
+#   PYVER (string): /opt/python-<PYVER>, the image's only python and PATH prefix
 #   SERVER_IMG (string): namespace of the committed image
 #   LATEST_VERSION (string): version tag suffix
 #   STAGE (string): scratch dir holding the stripped -basic config
@@ -1580,19 +1676,26 @@ compose_server() {
   # `age -j batchpass` (and every AGE_PASSPHRASE= script) with "plugin not
   # found" rather than anything a version check could catch.
   merge_payload "$container" "${GOBIN_IMG}" /usr/local/bin/age-plugin-batchpass /usr/local/bin/age-plugin-batchpass
+  # mcp carries two payloads: the uv/npm tool tree in /home, and its
+  # python-bound half (bin/ruff, bin/ty and their two packages). Guard the
+  # layer once, before either merge, so a stale one is named rather than
+  # discovered by the smoke test at the end.
+  require_payload "${MCP_IMG}" "/mcp-layer/opt/python-${PYVER}/bin/ruff"
   merge_payload "$container" "${MCP_IMG}" /home/opencode/.local /home/opencode/
-  # ruff/ty's bin dir, contents-merged over the identical /opt pydex already
-  # put here -- what puts both CLIs on the interpreter tree both stacks share
-  # (basic merges mcp too, just not pgassets/rusttools).
-  merge_payload "$container" "${MCP_IMG}" /mcp-layer/opt/. /opt
-  # ansible payload, staged the same way as the mcp layer above. Both stacks
-  # carry pydex now, so these venvs resolve and this is not full-only. Keeping
-  # it shared preserves what basic had when ansible came from the devtools
-  # apt list.
+  # Both stacks carry pydex, so contents-merging that subtree over the
+  # identical /opt/python-${PYVER} adds the CLIs and nothing else (basic merges
+  # mcp too, just not pgassets/rusttools). Merge the python-${PYVER} subtree
+  # rather than /mcp-layer/opt/. so /opt itself keeps pydex's mode and a layer
+  # built for a different PYVER cannot land a second tree beside it.
+  merge_payload "$container" "${MCP_IMG}" "/mcp-layer/opt/python-${PYVER}/." "/opt/python-${PYVER}/"
+  # ansible payload: the tool env and collections in /home, plus ansible-core's
+  # trees in /opt. This one IS additive -- ansible-core, Jinja2, PyYAML and the
+  # rest of its closure are not in pydex, so unlike mcp it has to merge its
+  # whole site-packages. Contents-merge for the same reason the devtools
+  # merges use "/.".
+  require_payload "${ANSIBLE_IMG}" "/ansible-layer/opt/python-${PYVER}/bin/ansible-playbook"
   merge_payload "$container" "${ANSIBLE_IMG}" /ansible-layer/home/opencode/.local /home/opencode/
   merge_payload "$container" "${ANSIBLE_IMG}" /ansible-layer/home/opencode/.ansible /home/opencode/
-  # ansible-core's own trees, over the identical /opt pydex already put here.
-  # Contents-merge for the same reason the devtools merges use "/.".
   merge_payload "$container" "${ANSIBLE_IMG}" /ansible-layer/opt/. /opt
   # devtools: apt installs into the layer's own rootfs, so these merge straight
   # from the image. The "/." contents-merge spelling is still required -- the
@@ -1653,7 +1756,34 @@ compose_server() {
     # .local/share on first run, which is EACCES without this.
     chmod o+rwx /home/opencode/.local /home/opencode/.local/share \
       /home/opencode/.config /home/opencode/.cache
+    # The interpreter tree is merged from root-owned layers and cp -a preserves
+    # their modes, while the runtime user is whatever the fortress maps in.
+    # Pin the invariant the smoke below relies on: every identity can read and
+    # execute the one python, whatever umask built the layer it came from.
+    chmod -R a+rX \"/opt/python-${PYVER}\"
   "
+  # Final-image smoke. Two things can only be proven here, not in the layers:
+  # every uv tool venv's base interpreter is the pydex tree this image actually
+  # carries (the venv hardcodes /opt/python-<PYVER> from bake time), and the
+  # /opt payloads merged over pydex are readable by the runtime user. A layer
+  # that outlived a PYVER bump used to ship silently -- the venv's python
+  # existed (the stale layer's bin copy) but its stdlib did not, so every MCP
+  # server exited with "ModuleNotFoundError: No module named 'encodings'" at
+  # runtime. Assert it at compose time instead.
+  buildah run --user opencode "$container" -- bash -ec '
+    set -e
+    for v in "$UV_TOOL_DIR"/*/; do
+      "$v/bin/python" -c "import sys, encodings; assert sys.base_prefix == sys.argv[1], (sys.prefix, sys.base_prefix)" "/opt/python-$1"
+    done
+    python3 -c "import ansible, jinja2, yaml"
+    # Both halves of the mcp payload: the imports prove site-packages, and
+    # python3 -m ruff proves the binary is where the package looks for it
+    # (ruff._find_ruff resolves sysconfig scripts, i.e. the same bin dir).
+    python3 -c "import ruff, ty"
+    python3 -m ruff --version >/dev/null
+    ruff --version
+    ty --version
+  ' check-mcp-payload "${PYVER}"
   buildah config --user opencode "$container"
   buildah config --workingdir /home/opencode/workspace "$container"
   buildah config --entrypoint '["opencode"]' "$container"
