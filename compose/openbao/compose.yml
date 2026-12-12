@@ -1,0 +1,32 @@
+name: openbao
+services:
+  openbao:
+    extends:
+      file: ../_common/app.yml
+      service: app
+    image: docker.io/openbao/openbao:2.7.3
+    container_name: openbao
+    user: 2005:2005
+    environment:
+      - BAO_ADDR=http://127.0.0.1:8200
+      - SKIP_CHOWN=true
+    ports:
+      - 127.0.0.1:8200:8200
+    volumes:
+      - /opt/appdata/openbao/config:/openbao/config:rw
+      - /opt/appdata/openbao/data:/openbao/file:rw
+    networks:
+      frontend:
+        ipv4_address: 172.25.0.2
+      traefik:
+    command: ["server"]
+
+networks:
+  frontend:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16
+        - subnet: fd25:1::/48
+  traefik:
+    external: true

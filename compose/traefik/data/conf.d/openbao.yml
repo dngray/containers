@@ -1,12 +1,12 @@
 http:
   services:
-    vault:
+    openbao:
       loadBalancer:
         servers:
-          - url: http://vault:8200
+          - url: http://openbao:8200
 
   routers:
-    vault-secure:
+    openbao-secure:
       rule: Host(`vault.{{ env "domain" }}`)
       entryPoints:
         - https
@@ -15,4 +15,4 @@ http:
         - secure-headers@file
       tls:
         certResolver: stepca
-      service: vault@file
+      service: openbao@file
