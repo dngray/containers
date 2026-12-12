@@ -1,10 +1,10 @@
 {
   "mcp": {
     "servers": {
-      "semble": { "type": "local", "command": ["semble"] },
-      "codebase_memory": { "type": "local", "command": ["code-index-mcp"] },
-      "repomix": { "type": "local", "command": ["repomix", "--mcp"] },
-      "lean_ctx": { "type": "local", "command": ["lean-ctx", "mcp"] }
+      "semble": { "type": "local", "command": ["semble"], "protocol": "2026-07-28" },
+      "codebase_memory": { "type": "local", "command": ["code-index-mcp"], "protocol": "legacy" },
+      "repomix": { "type": "local", "command": ["repomix", "--mcp"], "protocol": "2026-07-28" },
+      "lean_ctx": { "type": "local", "command": ["lean-ctx", "mcp"], "protocol": "2026-07-28" }
     }
   },
   "lsp": {

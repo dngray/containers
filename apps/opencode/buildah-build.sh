@@ -68,9 +68,16 @@
 #
 # opencode.json is copied verbatim from build/opencode/config/<api>/opencode.jsonc
 # (the full-stack config); the basic stack drops the lean_ctx entry via jq.
-# OPENCODE_API picks the file: v2 discovers opencode.json/.jsonc in the same
-# global config dir and keeps `lsp` as-is, so v2's copy is currently identical
-# to v1's; only the mcp server map is destined to move under `mcp.servers`.
+# OPENCODE_API picks the file. The two generations are no longer byte-identical:
+# v2 names a `protocol` for every local server (2026-07-28 for semble, repomix
+# and lean-ctx; legacy for code-index-mcp). Leaving one on `auto` is what broke
+# the seat: OpenCode 2.5.1 probes with `server/discover`, gave up before semble's
+# ~8 s cold start, lost that reply ("unknown message ID:
+# server-discover-probe-1"), and fell back to an `initialize` the server refuses
+# (semble >=0.7.3 pulls mcp>=2, whose stdio server locks the era on its first
+# frame). v1 (opencode 1.19.4) has only the initialize handshake and never
+# probes, so it keeps the bare entries; mcp-smoke.py enforces both contracts at
+# compose time.
 #
 # OPENCODE_API (v1 | v2, default v1) is a third, orthogonal dimension: the
 # STACK x SRC matrix above picks the layer set, while OPENCODE_API picks the
@@ -1631,7 +1638,8 @@ require_payload() {
 #   python, and its bin dir is the PATH prefix); full additionally picks
 #   pgassets and rusttools. Both merge ocbin, uvbin, gobin, mcp, ansible and
 #   devtools, bake the opencode.json (lean_ctx only for full), normalise
-#   /home/opencode ownership (chown HOST_UID:0, then chmod g=u), and set
+#   /home/opencode ownership (chown HOST_UID:0, then chmod g=u), run the final
+#   payload + MCP handshake smokes, and set
 #   user/workdir/entrypoint before committing. tail controls the local tag:
 #   empty -> latest + <version>, otherwise a distinct <tail> + <tail>-<version>.
 # Args:
@@ -1784,6 +1792,20 @@ compose_server() {
     ruff --version
     ty --version
   ' check-mcp-payload "${PYVER}"
+  # MCP handshake smoke. The baked config is a contract with each server's
+  # protocol era, and a disagreement is otherwise invisible until the seat
+  # starts: semble 0.9.0 answers only the 2026-07-28 envelope, so OpenCode 2.5.1
+  # on `auto` probed, lost the slow reply, fell back to an initialize the server
+  # refuses, and the seat shipped with no semble tools. apps/opencode/mcp-smoke.py
+  # verifies every local entry in this image's own config (v2 requires an
+  # explicit protocol so the probe path is never taken; v1 verifies the
+  # initialize handshake) and exercises tools/list. It runs as root with a
+  # scratch HOME under /tmp and kills each server after the handshake, so no
+  # model cache or root-owned state lands in /home/opencode.
+  buildah copy "$container" "${REPO_ROOT}/apps/opencode/mcp-smoke.py" /tmp/mcp-smoke.py
+  buildah run "$container" -- python3 /tmp/mcp-smoke.py \
+    /home/opencode/.config/opencode/opencode.json "${OPENCODE_API:-v2}"
+  buildah run "$container" -- rm -f /tmp/mcp-smoke.py
   buildah config --user opencode "$container"
   buildah config --workingdir /home/opencode/workspace "$container"
   buildah config --entrypoint '["opencode"]' "$container"
