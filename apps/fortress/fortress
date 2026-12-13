@@ -208,9 +208,10 @@ if [ "$MODE" = "opencode" ]; then
   OPENROUTER_API_KEY=$(gopass show ai/openrouter-api-key) || exit 1
   OPENAI_API_KEY=$(gopass show ai/openai-api-key) || exit 1
   ANTHROPIC_API_KEY=$(gopass show ai/anthropic-api-key) || exit 1
+  NANOGPT_API_KEY=$(gopass show ai/nanogpt-api-key) || exit 1
   fortress_write_auth_json
   ok "Wrote credential store: $FORTRESS_AUTH_JSON (0600)"
-  unset OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
+  unset OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY NANOGPT_API_KEY
 fi
 
 # Non-exported: seat panes re-fetch this themselves via gopass, so it never

@@ -1,4 +1,37 @@
 {
+  "provider": {
+    "nanogpt": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "NanoGPT",
+      "options": {
+        "baseURL": "https://api.nano-gpt.com/api/v1"
+      },
+      "models": {
+        "moonshotai/kimi-k3.1-pro": {
+          "name": "Kimi K3.1 Pro",
+          "limit": { "context": 1000000, "output": 65536 }
+        },
+        "deepseek/deepseek-v4": {
+          "name": "DeepSeek V4",
+          "limit": { "context": 128000, "output": 32768 }
+        },
+        "openai/gpt-6.3-astra": {
+          "name": "GPT-6.3 Astra",
+          "limit": { "context": 400000, "output": 65536 }
+        }
+      }
+    }
+  },
+  "model": "nanogpt/moonshotai/kimi-k3.1-pro",
+  "small_model": "nanogpt/deepseek/deepseek-v4",
+  "agent": {
+    "plan": {
+      "model": "nanogpt/openai/gpt-6.3-astra"
+    },
+    "build": {
+      "model": "nanogpt/moonshotai/kimi-k3.1-pro"
+    }
+  },
   "mcp": {
     "servers": {
       "semble": { "type": "local", "command": ["semble"], "protocol": "2026-07-28" },

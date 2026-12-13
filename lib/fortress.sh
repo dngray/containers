@@ -63,10 +63,11 @@ FORTRESS_VARIANTS="latest full-binary basic-binary"
 #   aider    -> OPENROUTER_API_KEY (its model is openrouter/anthropic/...)
 fortress_agent_keys() {
   case "$1" in
-  opencode) printf '%s\n' ai/openrouter-api-key ai/openai-api-key ai/anthropic-api-key ;;
+  opencode) printf '%s\n' ai/openrouter-api-key ai/openai-api-key ai/anthropic-api-key ai/nanogpt-api-key ;;
   goose)
     case "${GOOSE_MODE:-nanogpt}" in
     openrouter) printf '%s\n' ai/openrouter-api-key ;;
+    nanogpt) printf '%s\n' ai/nanogpt-api-key ;;
     *) printf '%s\n' ai/openai-api-key ;;
     esac
     ;;
@@ -213,10 +214,11 @@ fortress_write_auth_json() {
   _openrouter=${OPENROUTER_API_KEY:-}
   _openai=${OPENAI_API_KEY:-}
   _anthropic=${ANTHROPIC_API_KEY:-}
+  _nanogpt=${NANOGPT_API_KEY:-}
 
   printf '{' >>"$FORTRESS_AUTH_JSON"
   _first=1
-  for _pair in "openrouter:$_openrouter" "openai:$_openai" "anthropic:$_anthropic"; do
+  for _pair in "openrouter:$_openrouter" "openai:$_openai" "anthropic:$_anthropic" "nanogpt:$_nanogpt"; do
     _provider=${_pair%%:*}
     _key=${_pair#*:}
     [ -n "$_key" ] || continue
