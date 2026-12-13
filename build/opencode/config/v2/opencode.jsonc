@@ -3,18 +3,18 @@
     "nano-gpt": {
       "options": { "apiKey": "{file:/run/secrets/fortress/nanogpt}" },
       "whitelist": [
-        "moonshotai/kimi-k3.1-pro",
         "deepseek/deepseek-v4.1-flash",
-        "google/gemini-4-neon",
-        "openai/gpt-6.3-astra"
+        "deepseek/deepseek-v4-pro-0813",
+        "moonshotai/kimi-k3.1-pro",
+        "google/gemini-4-neon"
       ]
     }
   },
-  "model": "nano-gpt/moonshotai/kimi-k3.1-pro",
+  "model": "nano-gpt/deepseek/deepseek-v4.1-flash",
   "small_model": "nano-gpt/deepseek/deepseek-v4.1-flash",
   "agent": {
-    "plan": { "model": "nano-gpt/google/gemini-4-neon" },
-    "build": { "model": "nano-gpt/moonshotai/kimi-k3.1-pro" }
+    "plan": { "model": "nano-gpt/moonshotai/kimi-k3.1-pro" },
+    "build": { "model": "nano-gpt/deepseek/deepseek-v4.1-flash" }
   },
   "mcp": {
     "servers": {
