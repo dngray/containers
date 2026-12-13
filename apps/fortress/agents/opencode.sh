@@ -4,10 +4,10 @@
 # Sourced by fortress-exec. Contributes only image, mounts, env, and command;
 # the security baseline is applied by the caller.
 #
-# Provider API keys are NOT injected here. They live in auth.json inside the
-# share bind mount, which opencode reads natively. Injecting them as -e vars
-# would be redundant with the credential store and would widen their exposure
-# to anything that can read the container's process environment.
+# Provider API keys are NOT injected here. They live in /run/secrets/fortress
+# inside the share bind mount, which opencode reads natively. Injecting them as
+# -e vars would be redundant with the credential store and would widen their
+# exposure to anything that can read the container's process environment.
 #
 # Invoked as: fortress-exec opencode server|tui
 
@@ -37,7 +37,8 @@ fi
 
 F_JAIL_HOME="/home/opencode"
 F_JAIL_WORK="$F_JAIL_HOME/workspace/$REL_PATH"
-F_AUTH_JSON="${FORTRESS_AUTH_JSON:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/auth-${PROJECT_ID:-default}.json}"
+F_SECRETS_DIR="${FORTRESS_SECRETS_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/secrets-${PROJECT_ID:-default}}"
+
 F_EXTRA_FLAGS=(
   --pod "$POD_NAME"
   --group-add keep-groups
@@ -83,7 +84,7 @@ F_IMAGE=$(fortress_opencode_image "$ROLE") || {
 
 if [ "$ROLE" = "server" ]; then
   F_EXTRA_FLAGS+=("-i")
-  F_EXTRA_FLAGS+=(-v "$F_AUTH_JSON:$F_JAIL_HOME/.local/share/opencode/auth.json:ro")
+  F_EXTRA_FLAGS+=(-v "$F_SECRETS_DIR:/run/secrets/fortress:ro")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_USERNAME=$F_SERVER_USERNAME")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_PASSWORD=$F_SERVER_PASSWORD")
   F_CMD=(serve --port "$PORT" --hostname 127.0.0.1)

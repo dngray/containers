@@ -53,12 +53,13 @@ FORTRESS_AGENTS="aider goose opencode"
 FORTRESS_APIS="v1 v2"
 FORTRESS_VARIANTS="latest full-binary basic-binary"
 
-# Per-agent key set. Providers authenticate from ~/.local/share/opencode/auth.json
-# (masked into the container by the share bind mount), so these are NOT injected
-# as container env vars. The set is retained for the gopass pre-flight and for
-# goose, which needs its key inline because goose is not opencode.
+# Per-agent key set. Providers authenticate from
+# /run/secrets/fortress/<provider> (masked into the container by the share bind
+# mount), so these are NOT injected as container env vars. The set is retained
+# for the gopass pre-flight and for goose, which needs its key inline because
+# goose is not opencode.
 #
-#   opencode -> provider keys, delivered via auth.json
+#   opencode -> provider keys, delivered via /run/secrets/fortress/<provider>
 #   goose    -> exactly one key by GOOSE_MODE, passed as GOOSE_PROVIDER's key
 #   aider    -> OPENROUTER_API_KEY (its model is openrouter/anthropic/...)
 fortress_agent_keys() {
@@ -205,16 +206,16 @@ fortress_prepare_dirs() {
 # The server bind-password has no config or auth-store representation in
 # opencode, so it remains an environment variable scoped to the seat pane.
 # ---------------------------------------------------------------------------
-FORTRESS_AUTH_JSON="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/auth-${PROJECT_ID:-default}.json"
-# Write auth.json from the current environment's *_API_KEY values.
-# Creates the store with 0600 before writing so the key never exists in a
-# world-readable file, even briefly.
+FORTRESS_SECRETS_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/secrets-${PROJECT_ID:-default}"
 
-fortress_write_auth_json() {
-  mkdir -p -m 700 "$(dirname "$FORTRESS_AUTH_JSON")"
-  (umask 077 && : >"$FORTRESS_AUTH_JSON")
+# Write each populated *_API_KEY into a 0600 single-line file under
+# $FORTRESS_SECRETS_DIR (tmpfs) so OpenCode v2 reads them natively via
+# {file:/run/secrets/fortress/<provider>} without touching opencode.db or env.
+fortress_write_secrets() {
+  rm -rf "$FORTRESS_SECRETS_DIR"
+  mkdir -p -m 700 "$FORTRESS_SECRETS_DIR"
   if command -v chcon >/dev/null 2>&1 && [ -e "$FORTRESS_CONFIG/opencode" ]; then
-    chcon --reference="$FORTRESS_CONFIG/opencode" "$FORTRESS_AUTH_JSON" 2>/dev/null || true
+    chcon --reference="$FORTRESS_CONFIG/opencode" "$FORTRESS_SECRETS_DIR" 2>/dev/null || true
   fi
 
   _openrouter=${OPENROUTER_API_KEY:-}
@@ -222,18 +223,15 @@ fortress_write_auth_json() {
   _anthropic=${ANTHROPIC_API_KEY:-}
   _nanogpt=${NANOGPT_API_KEY:-}
 
-  printf '{' >>"$FORTRESS_AUTH_JSON"
-  _first=1
   for _pair in "openrouter:$_openrouter" "openai:$_openai" "anthropic:$_anthropic" "nanogpt:$_nanogpt"; do
     _provider=${_pair%%:*}
     _key=${_pair#*:}
     [ -n "$_key" ] || continue
-    [ "$_first" -eq 1 ] || printf ',' >>"$FORTRESS_AUTH_JSON"
-    _first=0
-    printf '"%s":{"type":"api","key":%s}' "$_provider" \
-      "$(printf '%s' "$_key" | jq -Rs .)" >>"$FORTRESS_AUTH_JSON"
+    _target="$FORTRESS_SECRETS_DIR/$_provider"
+    (umask 077 && printf '%s' "$_key" >"$_target")
+    if command -v chcon >/dev/null 2>&1 && [ -e "$FORTRESS_CONFIG/opencode" ]; then
+      chcon --reference="$FORTRESS_CONFIG/opencode" "$_target" 2>/dev/null || true
+    fi
+    chmod 600 "$_target"
   done
-  printf '}\n' >>"$FORTRESS_AUTH_JSON"
-
-  chmod 600 "$FORTRESS_AUTH_JSON"
 }

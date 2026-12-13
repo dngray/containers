@@ -165,9 +165,9 @@ cleanup_fortress() {
   podman ps -a --filter "name=fortress-.*-$PROJECT_ID" --format "{{.ID}}" |
     xargs -r podman rm -f -t 0 >/dev/null 2>&1
 
-  if [ -n "${FORTRESS_AUTH_JSON:-}" ]; then
-    rm -f "$FORTRESS_AUTH_JSON"
-    rmdir "$(dirname "$FORTRESS_AUTH_JSON")" 2>/dev/null || true
+  if [ -n "${FORTRESS_SECRETS_DIR:-}" ]; then
+    rm -rf "$FORTRESS_SECRETS_DIR"
+    rmdir "$(dirname "$FORTRESS_SECRETS_DIR")" 2>/dev/null || true
   fi
 
   ok "Gates closed."
@@ -192,8 +192,9 @@ podman pod create \
 # 6. Credentials
 #
 # Fetched into this shell's locals only. Provider keys go straight into
-# auth.json; the server bind-password is left unexported and re-fetched per
-# seat pane by fortress-exec. Nothing here reaches the zellij environment.
+# /run/secrets/fortress; the server bind-password is left unexported and
+# re-fetched per seat pane by fortress-exec. Nothing here reaches the zellij
+# environment.
 # ---------------------------------------------------------------------------
 info "Unlocking fortress credentials..."
 
@@ -208,15 +209,12 @@ gopass show ai/opencode-server-pass >/dev/null || {
 }
 
 if [ "$MODE" = "opencode" ]; then
-  # Plain locals, never exported: fortress_write_auth_json reads them from this
-  # shell. Exporting here would put them in the environment the launcher hands
-  # to zellij, which is the leak this whole arrangement exists to prevent.
-  # OPENROUTER_API_KEY=$(gopass show ai/openrouter-api-key) || exit 1
-  # OPENAI_API_KEY=$(gopass show ai/openai-api-key) || exit 1
-  # ANTHROPIC_API_KEY=$(gopass show ai/anthropic-api-key) || exit 1
-  NANOGPT_API_KEY=$(gopass show ai/nanogpt-api-key) || exit 1
-  fortress_write_auth_json
-  ok "Wrote credential store: $FORTRESS_AUTH_JSON (0600)"
+  # OPENROUTER_API_KEY=$(gopass show -o ai/openrouter-api-key) || exit 1
+  # OPENAI_API_KEY=$(gopass show -o ai/openai-api-key) || exit 1
+  # ANTHROPIC_API_KEY=$(gopass show -o ai/anthropic-api-key) || exit 1
+  NANOGPT_API_KEY=$(gopass show -o ai/nanogpt-api-key) || exit 1
+  fortress_write_secrets
+  ok "Wrote credential directory: $FORTRESS_SECRETS_DIR (0700/0600)"
   unset OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY NANOGPT_API_KEY
 fi
 

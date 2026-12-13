@@ -6,7 +6,8 @@
 # behaviour that is easy to break silently:
 #
 #   * no credential is ever exported into the launcher environment
-#   * provider keys land in auth.json (0600), never in the podman argv
+#   * provider keys land in /run/secrets/fortress/<provider> (0600), never in
+#     the podman argv
 #   * the security baseline survives in every agent/role combination
 #   * v1 and v2 differ only in port, probe path, and server argv
 #   * the workspace path mapping rejects unlabelled roots
@@ -186,7 +187,7 @@ echo "credential scoping"
 for role in server tui; do
   out=$(plan opencode "$role" v1 latest)
   leaked=""
-  for key in OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY; do
+  for key in OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY NANOGPT_API_KEY; do
     case "$out" in
     *"$key="*) leaked="$key" ;;
     esac
@@ -459,42 +460,48 @@ check "maps ~/workspace/<rel>" \
 rm -rf "$thome"
 
 # ---------------------------------------------------------------------------
-# 5. auth.json writer: 0600, valid JSON, no key material in argv
+# 5. secrets writer: 0700 dir, 0600 files, raw key values, mounted :ro
 # ---------------------------------------------------------------------------
 echo
-echo "auth.json writer"
-ahome=$(mktemp -d)
+echo "secrets writer"
+shome=$(mktemp -d)
 (
-  HOME="$ahome"
-  FORTRESS_HOME="$ahome"
-  FORTRESS_CONFIG="$ahome/.config/fortress"
-  export HOME FORTRESS_HOME FORTRESS_CONFIG
+  HOME="$shome"
+  FORTRESS_HOME="$shome"
+  FORTRESS_CONFIG="$shome/.config/fortress"
+  XDG_RUNTIME_DIR="$shome/run"
+  PROJECT_ID="testproj"
+  export HOME FORTRESS_HOME FORTRESS_CONFIG XDG_RUNTIME_DIR PROJECT_ID
   . "$REPO_ROOT/lib/fortress.sh"
   OPENROUTER_API_KEY=or-key-value
   OPENAI_API_KEY=oa-key-value
   ANTHROPIC_API_KEY=an-key-value
-  fortress_write_auth_json
+  NANOGPT_API_KEY=ng-key-value
+  fortress_write_secrets
 )
-ah="$ahome/.config/fortress/opencode/share/auth.json"
-[ -f "$ah" ] && pass "auth.json written" || fail "auth.json missing"
-check "auth.json mode is 0600" \
-  "$([ "$(stat -c '%a' "$ah" 2>/dev/null || stat -f '%Lp' "$ah")" = "600" ] && echo 0 || echo 1)" \
-  "mode $(stat -c '%a' "$ah" 2>/dev/null || stat -f '%Lp' "$ah")"
-check "auth.json is valid JSON" \
-  "$(jq -e . "$ah" >/dev/null 2>&1 && echo 0 || echo 1)"
-check "auth.json has all three providers" \
-  "$([ "$(jq -r 'keys | length' "$ah" 2>/dev/null)" = "3" ] && echo 0 || echo 1)" \
-  "$(jq -r 'keys' "$ah" 2>/dev/null)"
-check "auth.json entries are type=api" \
-  "$([ "$(jq -r '[.[] | select(.type == "api")] | length' "$ah" 2>/dev/null)" = "3" ] && echo 0 || echo 1)"
-rm -rf "$ahome"
+sdir="$shome/run/fortress/secrets-testproj"
+[ -d "$sdir" ] && pass "secrets directory created" || fail "secrets directory missing"
+check "secrets directory mode is 0700" \
+  "$([ "$(stat -c '%a' "$sdir" 2>/dev/null || stat -f '%Lp' "$sdir")" = "700" ] && echo 0 || echo 1)" \
+  "mode $(stat -c '%a' "$sdir" 2>/dev/null || stat -f '%Lp' "$sdir")"
+for pair in "openrouter:or-key-value" "openai:oa-key-value" "anthropic:an-key-value" "nanogpt:ng-key-value"; do
+  p=${pair%%:*}
+  want=${pair#*:}
+  sf="$sdir/$p"
+  [ -f "$sf" ] && pass "secret file written: $p" || fail "secret file missing: $p"
+  check "$p secret mode is 0600" \
+    "$([ "$(stat -c '%a' "$sf" 2>/dev/null || stat -f '%Lp' "$sf")" = "600" ] && echo 0 || echo 1)"
+  check "$p secret content matches exact key" \
+    "$([ "$(cat "$sf" 2>/dev/null)" = "$want" ] && echo 0 || echo 1)"
+done
+rm -rf "$shome"
 
 # ---------------------------------------------------------------------------
 # 6. Launcher must not export provider keys into the zellij environment
 # ---------------------------------------------------------------------------
 echo
 echo "launcher credential hygiene"
-if grep -Eq '^[[:space:]]*export .*(OPENROUTER_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)' "$FORTRESS_DIR/fortress"; then
+if grep -Eq '^[[:space:]]*export .*(OPENROUTER_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|NANOGPT_API_KEY)' "$FORTRESS_DIR/fortress"; then
   fail "fortress exports a provider key" "grep found an export line"
 else
   pass "fortress exports no provider key"
@@ -607,8 +614,8 @@ check "every continue is preceded by a sleep" \
 check "credits refresh is 1200s" \
   "$(grep -q '^REFRESH_SECONDS=1200$' "$CREDITS" && echo 0 || echo 1)"
 check "credits curl is bounded" \
-  "$(grep -q -- '--max-time' "$CREDITS" \
-     && grep -q -- '--connect-timeout' "$CREDITS" && echo 0 || echo 1)"
+  "$(grep -q -- '--max-time' "$CREDITS" &&
+    grep -q -- '--connect-timeout' "$CREDITS" && echo 0 || echo 1)"
 
 echo
 echo "---------------------------------------"

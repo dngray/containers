@@ -4,10 +4,10 @@
 # Sourced by fortress-exec. Contributes only image, mounts, env, and command;
 # the security baseline is applied by the caller.
 #
-# goose is not opencode and has no auth.json store, so its provider key is
-# fetched here and passed inline as GOOSE_PROVIDER's key. Only the key for the
-# active GOOSE_MODE is fetched -- the seat never receives the other provider's
-# credential.
+# goose is not opencode and has no /run/secrets/fortress/<provider> store, so
+# its provider key is fetched here and passed inline as GOOSE_PROVIDER's key.
+# Only the key for the active GOOSE_MODE is fetched -- the seat never receives
+# the other provider's credential.
 #
 # Invoked as: fortress-exec goose server|session
 
