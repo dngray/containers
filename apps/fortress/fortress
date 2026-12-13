@@ -205,9 +205,9 @@ if [ "$MODE" = "opencode" ]; then
   # Plain locals, never exported: fortress_write_auth_json reads them from this
   # shell. Exporting here would put them in the environment the launcher hands
   # to zellij, which is the leak this whole arrangement exists to prevent.
-  OPENROUTER_API_KEY=$(gopass show ai/openrouter-api-key) || exit 1
-  OPENAI_API_KEY=$(gopass show ai/openai-api-key) || exit 1
-  ANTHROPIC_API_KEY=$(gopass show ai/anthropic-api-key) || exit 1
+  # OPENROUTER_API_KEY=$(gopass show ai/openrouter-api-key) || exit 1
+  # OPENAI_API_KEY=$(gopass show ai/openai-api-key) || exit 1
+  # ANTHROPIC_API_KEY=$(gopass show ai/anthropic-api-key) || exit 1
   NANOGPT_API_KEY=$(gopass show ai/nanogpt-api-key) || exit 1
   fortress_write_auth_json
   ok "Wrote credential store: $FORTRESS_AUTH_JSON (0600)"

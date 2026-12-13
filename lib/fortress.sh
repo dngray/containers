@@ -63,7 +63,11 @@ FORTRESS_VARIANTS="latest full-binary basic-binary"
 #   aider    -> OPENROUTER_API_KEY (its model is openrouter/anthropic/...)
 fortress_agent_keys() {
   case "$1" in
-  opencode) printf '%s\n' ai/openrouter-api-key ai/openai-api-key ai/anthropic-api-key ai/nanogpt-api-key ;;
+  opencode)
+    printf '%s\n' ai/nanogpt-api-key
+    # Uncomment if re-enabling additional providers:
+    # printf '%s\n' ai/openrouter-api-key ai/openai-api-key ai/anthropic-api-key
+    ;;
   goose)
     case "${GOOSE_MODE:-nanogpt}" in
     openrouter) printf '%s\n' ai/openrouter-api-key ;;
@@ -75,7 +79,6 @@ fortress_agent_keys() {
   *) return 1 ;;
   esac
 }
-
 # ---------------------------------------------------------------------------
 # opencode API generation differences.
 #
