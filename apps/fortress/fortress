@@ -164,6 +164,12 @@ cleanup_fortress() {
   # Orphaned containers belonging ONLY to this project context.
   podman ps -a --filter "name=fortress-.*-$PROJECT_ID" --format "{{.ID}}" |
     xargs -r podman rm -f -t 0 >/dev/null 2>&1
+
+  if [ -n "${FORTRESS_AUTH_JSON:-}" ]; then
+    rm -f "$FORTRESS_AUTH_JSON"
+    rmdir "$(dirname "$FORTRESS_AUTH_JSON")" 2>/dev/null || true
+  fi
+
   ok "Gates closed."
 }
 
@@ -227,4 +233,4 @@ export GOGOOSE_MODE="${GOOSE_MODE:-nanogpt}"
 # 7. Execution environment launch
 # ---------------------------------------------------------------------------
 info "Fortifying workspace in $MODE mode at: $FORTRESS_PATH"
-exec zellij --layout "$REPO_ROOT/layouts/${MODE}-fortress.kdl"
+zellij --layout "$REPO_ROOT/layouts/${MODE}-fortress.kdl"

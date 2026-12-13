@@ -205,14 +205,17 @@ fortress_prepare_dirs() {
 # The server bind-password has no config or auth-store representation in
 # opencode, so it remains an environment variable scoped to the seat pane.
 # ---------------------------------------------------------------------------
-FORTRESS_AUTH_JSON="$FORTRESS_CONFIG/opencode/share/auth.json"
-
+FORTRESS_AUTH_JSON="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/auth-${PROJECT_ID:-default}.json"
 # Write auth.json from the current environment's *_API_KEY values.
 # Creates the store with 0600 before writing so the key never exists in a
 # world-readable file, even briefly.
+
 fortress_write_auth_json() {
-  mkdir -p "$(dirname "$FORTRESS_AUTH_JSON")"
+  mkdir -p -m 700 "$(dirname "$FORTRESS_AUTH_JSON")"
   (umask 077 && : >"$FORTRESS_AUTH_JSON")
+  if command -v chcon >/dev/null 2>&1 && [ -e "$FORTRESS_CONFIG/opencode" ]; then
+    chcon --reference="$FORTRESS_CONFIG/opencode" "$FORTRESS_AUTH_JSON" 2>/dev/null || true
+  fi
 
   _openrouter=${OPENROUTER_API_KEY:-}
   _openai=${OPENAI_API_KEY:-}

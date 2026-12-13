@@ -37,7 +37,7 @@ fi
 
 F_JAIL_HOME="/home/opencode"
 F_JAIL_WORK="$F_JAIL_HOME/workspace/$REL_PATH"
-
+F_AUTH_JSON="${FORTRESS_AUTH_JSON:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/auth-${PROJECT_ID:-default}.json}"
 F_EXTRA_FLAGS=(
   --pod "$POD_NAME"
   --group-add keep-groups
@@ -83,6 +83,7 @@ F_IMAGE=$(fortress_opencode_image "$ROLE") || {
 
 if [ "$ROLE" = "server" ]; then
   F_EXTRA_FLAGS+=("-i")
+  F_EXTRA_FLAGS+=(-v "$F_AUTH_JSON:$F_JAIL_HOME/.local/share/opencode/auth.json:ro")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_USERNAME=$F_SERVER_USERNAME")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_PASSWORD=$F_SERVER_PASSWORD")
   F_CMD=(serve --port "$PORT" --hostname 127.0.0.1)
@@ -102,8 +103,8 @@ else
   # read from the environment in both, since neither generation has a flag for
   # it on the TUI side.
   case "${OPENCODE_API}" in
-    v1) F_ATTACH="exec opencode attach \"${SERVER_URL}\" --password \"\${OPENCODE_SERVER_PASSWORD}\" --dir ." ;;
-    v2) F_ATTACH="exec opencode --server \"${SERVER_URL}\" ." ;;
+  v1) F_ATTACH="exec opencode attach \"${SERVER_URL}\" --password \"\${OPENCODE_SERVER_PASSWORD}\" --dir ." ;;
+  v2) F_ATTACH="exec opencode --server \"${SERVER_URL}\" ." ;;
   esac
   F_CMD=(-ec "
     deadline=\$((SECONDS + 60))
