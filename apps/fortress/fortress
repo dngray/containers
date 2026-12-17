@@ -198,7 +198,10 @@ podman pod create \
 # ---------------------------------------------------------------------------
 info "Unlocking fortress credentials..."
 
-SERVER_USERNAME="opencode"
+# HTTP Basic auth username is fixed to `opencode`: v2.6.1 hardcodes it in
+# packages/server/src/auth.ts (the old OPENCODE_SERVER_USERNAME variable is no
+# longer read), and v1 defaults to the same string. Only the password is env
+# configurable, so no username variable is exported to seat panes.
 # Pre-flight only: this proves the store is readable at launch so a locked or
 # missing entry fails here rather than inside a seat pane. The value itself is
 # discarded — fortress-exec re-fetches it per pane, so it never reaches the
@@ -218,11 +221,8 @@ if [ "$MODE" = "opencode" ]; then
   unset OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY NANOGPT_API_KEY
 fi
 
-# Non-exported: seat panes re-fetch this themselves via gopass, so it never
-# lands in the zellij session environment.
-export FORTRESS_SERVER_USERNAME="$SERVER_USERNAME"
-unset SERVER_USERNAME
-
+# The password itself is never exported here: seat panes re-fetch it from
+# gopass themselves, so it does not land in the zellij session environment.
 export OPENCODE_VARIANT="$VARIANT"
 export OPENCODE_API="$API"
 export GOGOOSE_MODE="${GOOSE_MODE:-nanogpt}"

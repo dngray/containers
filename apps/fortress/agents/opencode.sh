@@ -68,7 +68,13 @@ F_SERVER_PASSWORD=$(gopass show ai/opencode-server-pass) || {
   error "Could not read the server password from the secret store."
   exit 1
 }
-F_SERVER_USERNAME=${FORTRESS_SERVER_USERNAME:-opencode}
+# v2.6.1 hardcodes the Basic auth username to `opencode` in
+# packages/server/src/auth.ts; v1 defaults to the same string. Do not pass a
+# username env var -- v2 ignores OPENCODE_SERVER_USERNAME. The password rides
+# on OPENCODE_SERVER_PASSWORD: v2.6.1 prefers OPENCODE_PASSWORD but keeps
+# OPENCODE_SERVER_PASSWORD as its legacy fallback, and v1 only reads the
+# latter. Both are stripped from the env before the server spawns helpers.
+F_SERVER_USERNAME="opencode"
 
 PORT=$(fortress_api_port "$OPENCODE_API") || {
   error "Unknown opencode API generation '$OPENCODE_API' (expected v1 or v2)."
@@ -85,11 +91,9 @@ F_IMAGE=$(fortress_opencode_image "$ROLE") || {
 if [ "$ROLE" = "server" ]; then
   F_EXTRA_FLAGS+=("-i")
   F_EXTRA_FLAGS+=(-v "$F_SECRETS_DIR:/run/secrets/fortress:ro")
-  F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_USERNAME=$F_SERVER_USERNAME")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_PASSWORD=$F_SERVER_PASSWORD")
   F_CMD=(serve --port "$PORT" --hostname 127.0.0.1)
 else
-  F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_USERNAME=$F_SERVER_USERNAME")
   F_EXTRA_FLAGS+=(-e "OPENCODE_SERVER_PASSWORD=$F_SERVER_PASSWORD")
   F_EXTRA_FLAGS+=("-i" "--tty" "--entrypoint" "bash")
 
@@ -99,10 +103,9 @@ else
   # proceed anyway so the attach surfaces its own error (fortress-probe parity).
   #
   # v2 deleted the `attach` subcommand: the TUI is now the ROOT command and
-  # takes --server plus an optional [directory] positional (confirmed against
-  # `opencode --help` for 2.0.22). v1 keeps `attach ... --dir`. The password is
-  # read from the environment in both, since neither generation has a flag for
-  # it on the TUI side.
+  # takes --server plus an optional [directory] positional. v1 keeps
+  # `attach ... --dir`. The password is read from the environment in both,
+  # since neither generation has a flag for it on the TUI side.
   case "${OPENCODE_API}" in
   v1) F_ATTACH="exec opencode attach \"${SERVER_URL}\" --password \"\${OPENCODE_SERVER_PASSWORD}\" --dir ." ;;
   v2) F_ATTACH="exec opencode --server \"${SERVER_URL}\" ." ;;

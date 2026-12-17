@@ -199,13 +199,45 @@ done
 
 # The server bind-password IS expected as a container env var: opencode has no
 # config or auth-store representation for it. Guard the reason, not the absence.
-for role in server tui; do
-  out=$(plan opencode "$role" v1 latest)
-  case "$out" in
-  *OPENCODE_SERVER_PASSWORD=*) pass "opencode $role: bind-password passed explicitly (no config home)" ;;
-  *) fail "opencode $role: bind-password missing" "TUI attach would fail" ;;
-  esac
+# v2.6.1 hardcodes the HTTP Basic username to `opencode` and ignores
+# OPENCODE_SERVER_USERNAME, so the fixed username must never be passed via env
+# for either generation (v1 also defaults to `opencode`).
+for api in v1 v2; do
+  for role in server tui; do
+    out=$(plan opencode "$role" "$api" latest)
+    case "$out" in
+    *OPENCODE_SERVER_PASSWORD=*) pass "opencode $api $role: bind-password passed explicitly (no config home)" ;;
+    *) fail "opencode $api $role: bind-password missing" "TUI attach would fail" ;;
+    esac
+    case "$out" in
+    *OPENCODE_SERVER_USERNAME=*) fail "opencode $api $role: fixed username must not be passed via env" ;;
+    *) pass "opencode $api $role: fixed username not env-passed" ;;
+    esac
+  done
 done
+
+# fortress-probe authenticates as the fixed `opencode` user and mirrors v2's
+# OPENCODE_PASSWORD > OPENCODE_SERVER_PASSWORD precedence.
+probe_home=$(mktemp -d)
+mkdir -p "$probe_home/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$PROBE_ARGS"\nexit 0\n' >"$probe_home/bin/curl"
+chmod +x "$probe_home/bin/curl"
+PROBE_ARGS="$probe_home/args" OPENCODE_SERVER_USERNAME=ignored OPENCODE_SERVER_PASSWORD=legacy \
+  PATH="$probe_home/bin:$PATH" "$FORTRESS_DIR/fortress-probe" http://127.0.0.1:49374/api/info 2>/dev/null
+probe_args=$(tr '\n' ' ' <"$probe_home/args")
+case "$probe_args" in
+*"-u opencode:legacy "*) pass "fortress-probe uses fixed username opencode" ;;
+*) fail "fortress-probe auth wrong" "args: $probe_args" ;;
+esac
+rm -f "$probe_home/args"
+PROBE_ARGS="$probe_home/args" OPENCODE_PASSWORD=preferred OPENCODE_SERVER_PASSWORD=legacy \
+  PATH="$probe_home/bin:$PATH" "$FORTRESS_DIR/fortress-probe" http://127.0.0.1:49374/api/info 2>/dev/null
+probe_args=$(tr '\n' ' ' <"$probe_home/args")
+case "$probe_args" in
+*"-u opencode:preferred "*) pass "fortress-probe prefers OPENCODE_PASSWORD like v2" ;;
+*) fail "fortress-probe password precedence wrong" "args: $probe_args" ;;
+esac
+rm -rf "$probe_home"
 
 # goose speaks the OpenAI-compatible protocol regardless of upstream, so the
 # env var NAME is always OPENAI_API_KEY. Which key VALUE lands there depends on
@@ -415,6 +447,46 @@ rm -rf "$DIFF_HOME"
 unset PLAN_HOME
 
 # ---------------------------------------------------------------------------
+# 3b. opencode v2 config shape and pinned defaults
+# ---------------------------------------------------------------------------
+echo
+echo "opencode config and defaults"
+v2cfg="$REPO_ROOT/build/opencode/config/v2/opencode.jsonc"
+check "v2 config parses as JSON" "$(jq empty "$v2cfg" 2>/dev/null && echo 0 || echo 1)"
+check "v2 config uses native provider alias + deny policy + agents" "$(
+  jq -e '
+    .providers["nano-gpt-allowlist"].canonical == "nano-gpt" and
+    ([.policies[]? | select(.action == "provider.use" and .resource == "nano-gpt" and .effect == "deny")] | length) == 1 and
+    (.model | startswith("nano-gpt-allowlist/")) and
+    (.agents.title.model | startswith("nano-gpt-allowlist/")) and
+    (.agents.plan.model | startswith("nano-gpt-allowlist/")) and
+    (.agents.build.model | startswith("nano-gpt-allowlist/")) and
+    (has("provider") | not) and (has("whitelist") | not) and (has("small_model") | not) and (has("agent") | not)
+  ' "$v2cfg" >/dev/null 2>&1 && echo 0 || echo 1
+)"
+check "v2 config names a protocol for every local MCP server" "$(
+  jq -e '
+    (.mcp.servers | length) == 4 and
+    all(.mcp.servers[]; .type == "local" and (.protocol == "2026-07-28" or .protocol == "legacy"))
+  ' "$v2cfg" >/dev/null 2>&1 && echo 0 || echo 1
+)"
+check "opencode v2 default version is 2.6.1" "$(
+  grep -Fq 'v2) OC_DEFAULT_VERSION="2.6.1" ;;' "$REPO_ROOT/apps/opencode/opencode.sh" && echo 0 || echo 1
+)"
+check "buildah v2 default version is 2.6.1" "$(
+  grep -Fq 'OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.1}"' "$REPO_ROOT/apps/opencode/buildah-build.sh" && echo 0 || echo 1
+)"
+check "buildah defaults OPENCODE_API to v2" "$(
+  grep -Fq 'OPENCODE_API="${OPENCODE_API:-v2}"' "$REPO_ROOT/apps/opencode/buildah-build.sh" && echo 0 || echo 1
+)"
+check "v2 source build wires extracted Rune Web assets" "$(
+  grep -Fq 'extract-web-assets.mjs' "$REPO_ROOT/apps/opencode/buildah-build.sh" &&
+    grep -Fq 'OPENCODE_WEB_DIR=' "$REPO_ROOT/apps/opencode/buildah-build.sh" &&
+    ! grep -Fq -- '--skip-web-ui' <(grep -v '^[[:space:]]*#' "$REPO_ROOT/apps/opencode/buildah-build.sh") &&
+    echo 0 || echo 1
+)"
+
+# ---------------------------------------------------------------------------
 # 4. Workspace path mapping
 # ---------------------------------------------------------------------------
 echo
@@ -505,6 +577,11 @@ if grep -Eq '^[[:space:]]*export .*(OPENROUTER_API_KEY|OPENAI_API_KEY|ANTHROPIC_
   fail "fortress exports a provider key" "grep found an export line"
 else
   pass "fortress exports no provider key"
+fi
+if grep -Eq '^[[:space:]]*export .*(OPENCODE_SERVER_USERNAME|FORTRESS_SERVER_USERNAME)' "$FORTRESS_DIR/fortress"; then
+  fail "fortress exports a username override" "v2.6.1 hardcodes username opencode"
+else
+  pass "fortress exports no username override"
 fi
 
 # ---------------------------------------------------------------------------

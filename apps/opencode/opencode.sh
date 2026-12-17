@@ -62,7 +62,7 @@ BUILDAH="${REPO_ROOT}/apps/opencode/buildah-build.sh"
 oc_generation_defaults() {
   case "${OPENCODE_API}" in
     v1) OC_DEFAULT_VERSION="1.19.4" ;;
-    v2) OC_DEFAULT_VERSION="2.1.4" ;;
+    v2) OC_DEFAULT_VERSION="2.6.1" ;;
     *)
       error "Error: Unknown OPENCODE_API '${OPENCODE_API}' (expected v1 or v2)."
       exit 1
@@ -76,14 +76,14 @@ oc_generation_defaults() {
 # latest_v2_tag()
 #
 # Description: newest v2 version, as a bare semver string with no v prefix.
-#   v2 tags never appear in the GitHub releases endpoint -- releases/latest
-#   tracks v1 (1.19.4) and releases/tags/v2.x.y is a 404, because no
-#   workflow creates a Release for a v2 tag. The npm opencode-ai launcher is
-#   no help either: its latest dist-tag tracks v1 (1.19.4), since v2 ships as
-#   @opencode/cli-*. So the tag list itself is the only generation-aware
-#   source. Read via ls-remote (no API token, no rate limit); peeled ^{}
-#   refs are dropped and non-release tags (0.0.0-*, -rc*) are filtered so the
-#   semver sort cannot pick one up.
+#   Upstream now also publishes GitHub Releases for v2 tags, but the releases
+#   feed carries both generations and releases/latest has already returned a
+#   v2 tag, so it is not a clean per-generation source. The npm opencode-ai
+#   launcher is no help either: its latest dist-tag tracks v1 (1.19.4), since
+#   v2 ships as @opencode/cli-*. The tag list itself is the generation-aware
+#   source: read via ls-remote (no API token, no rate limit), drop peeled ^{}
+#   refs, filter non-release tags (0.0.0-*, -rc*), then take the highest plain
+#   v2 semver.
 # Outputs:
 #   Prints the version to stdout; empty if the lookup fails
 # ---------------------------------------------------------------------------
@@ -105,14 +105,17 @@ latest_v2_tag() {
 #   the active generation) and RESOLVED_HASH (short commit hash of
 #   OPENCODE_TAG / that version).
 #
-#   v1 resolves through the GitHub releases endpoint. v2 cannot -- see
-#   latest_v2_tag() -- so it sorts the tag list instead. Either way
-#   LATEST_VERSION falls back to OC_DEFAULT_VERSION (the generation's pinned
-#   release) when the lookup fails, so an unreachable network degrades to the
-#   newest version we have actually validated rather than to a stale one.
+#   v1 resolves through the GitHub releases endpoint, filtered to v1.* tags:
+#   upstream now publishes Releases for v2 tags too, and releases/latest can
+#   return a v2 tag (v2.6.1 at the time of writing), so an unfiltered read
+#   would hand a v2 version/tag to a v1 build. v2 sorts the tag list instead
+#   (see latest_v2_tag()). Either way LATEST_VERSION falls back to
+#   OC_DEFAULT_VERSION (the generation's pinned release) when the lookup fails,
+#   so an unreachable network degrades to the newest version we have actually
+#   validated rather than to a stale one.
 #
 #   RESOLVED_HASH tries the peeled tag, the plain tag, then HEAD. The peeled
-#   form is what an annotated tag needs (v1.18.34 was one; v1.19.4 and v2.1.4
+#   form is what an annotated tag needs (v1.18.34 was one; v1.19.4 and v2.6.1
 #   are lightweight, so they resolve on the plain-tag branch).
 # Globals:
 #   LATEST_VERSION (string): set if empty; exported for buildah-build.sh
@@ -127,9 +130,10 @@ resolve_version() {
   if [ -z "${LATEST_VERSION:-}" ]; then
     case "${OPENCODE_API}" in
       v1)
-        info "==> Querying upstream repository for latest stable release tag..."
-        LATEST_VERSION=$(curl -s "https://api.github.com/repos/anomalyco/opencode/releases/latest" |
-          jq -r .tag_name | sed 's/^v//' || true)
+        info "==> Querying upstream repository for latest stable v1 release tag..."
+        LATEST_VERSION=$(curl -s "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100" |
+          jq -r '[.[] | select(.tag_name | startswith("v1."))][0].tag_name // empty' |
+          sed 's/^v//' || true)
         ;;
       *)
         info "==> Querying upstream repository for latest v2 tag..."

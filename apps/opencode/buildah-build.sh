@@ -69,30 +69,30 @@
 # opencode.json is copied verbatim from build/opencode/config/<api>/opencode.jsonc
 # (the full-stack config); the basic stack drops the lean_ctx entry via jq.
 # OPENCODE_API picks the file. The two generations are no longer byte-identical:
-# v2 names a `protocol` for every local server (2026-07-28 for semble, repomix
-# and lean-ctx; legacy for code-index-mcp). Leaving one on `auto` is what broke
-# the seat: OpenCode 2.5.1 probes with `server/discover`, gave up before semble's
-# ~8 s cold start, lost that reply ("unknown message ID:
-# server-discover-probe-1"), and fell back to an `initialize` the server refuses
-# (semble >=0.7.3 pulls mcp>=2, whose stdio server locks the era on its first
-# frame). v1 (opencode 1.19.4) has only the initialize handshake and never
-# probes, so it keeps the bare entries; mcp-smoke.py enforces both contracts at
-# compose time.
+# v2.6.1 uses native `providers`/`policies`/`agents` (a `nano-gpt-allowlist`
+# alias over the catalog `nano-gpt`, a provider.use deny on the bare catalog id,
+# and model selections that point at the alias) and names a `protocol` for every
+# local server (2026-07-28 for semble, repomix and lean-ctx; legacy for
+# code-index-mcp). Leaving one on `auto` is what broke the seat: OpenCode 2.5.1
+# probes with `server/discover`, gave up before semble's ~8 s cold start, lost
+# that reply ("unknown message ID: server-discover-probe-1"), and fell back to an
+# `initialize` the server refuses (semble >=0.7.3 pulls mcp>=2, whose stdio
+# server locks the era on its first frame). v1 (opencode 1.19.4) has only the
+# initialize handshake and never probes, so it keeps the bare entries;
+# mcp-smoke.py enforces both contracts at compose time.
 #
-# OPENCODE_API (v1 | v2, default v1) is a third, orthogonal dimension: the
+# OPENCODE_API (v1 | v2, default v2) is a third, orthogonal dimension: the
 # STACK x SRC matrix above picks the layer set, while OPENCODE_API picks the
 # API generation's config, SELinux policy and launcher wiring. It is
 # deliberately NOT part of the variant name, so the image set stays the same
 # for both generations and the variant selector is unchanged -- the fortress
 # launcher carries it as its own trailing [v1|v2] argument instead, defaulting
-# to v1.
+# to v2.
 #
 # config_source() reads it to pick build/opencode/config/$OPENCODE_API, and the
-# fortress SELinux policy is versioned the same way. v2 has no image yet, so
-# nothing here builds one: generation only selects among pre-existing inputs,
-# and the launcher refuses v2 until a v2 image exists. Note that the image tag
+# fortress SELinux policy is versioned the same way. Note that the image tag
 # does not encode the generation -- as upstream does, the version tag carries
-# it (1.18.33 is v1, 2.0.18 is v2) and :latest is a single mutable pointer.
+# it (1.x is v1, 2.x is v2) and :latest is a single mutable pointer.
 #
 # ---------------------------------------------------------------------------
 # Environment (set by apps/opencode/opencode.sh or lib/cli.sh)
@@ -101,7 +101,7 @@
 #   REQUIRED  RESOLVED_HASH 7-char tag hash that tags/shames ocbin layers
 #   REQUIRED  OPENCODE_TAG  git tag / release tag, default v${LATEST_VERSION}
 #   OPTIONAL  LATEST_VERSION, HOST_UID, HOST_GID (lib/cli.sh), STACK, SRC,
-#             TAIL, OPENCODE_API (v1 | v2, default v1), BUILD_JOBS (parallelism,
+#             TAIL, OPENCODE_API (v1 | v2, default v2), BUILD_JOBS (parallelism,
 #             default nproc),
 #             PYTHON_VERSION (default 3.15.3), PGVECTOR_VERSION (default 0.8.2),
 #             HADOLINT_VERSION (default v2.15.1), GOMPLATE_VERSION (default
@@ -241,7 +241,7 @@ v1)
   OC_CHANNEL="prod"
   ;;
 v2)
-  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.1.4}"
+  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.1}"
   # MUST be a channel whose defaultPort() is 0xc0de (49374). service-config.ts
   # returns 0xc0de only for latest|dev|beta|next and otherwise HASHES the
   # channel name into 10000-59999, so baking v1's "prod" here would silently
@@ -257,7 +257,7 @@ esac
 
 # Offline floor only. Used when the tag's package.json cannot be fetched; the
 # post-checkout assert still decides whether that guess was right. Both pinned
-# baselines (v1.19.4, v2.1.4) declare bun@1.4.4.
+# baselines (v1.19.4, v2.6.1) declare bun@1.4.4.
 OC_BUN_FALLBACK="docker.io/oven/bun:1.4.4-debian"
 
 : "${OPENCODE_TAG:=v${LATEST_VERSION:-$OC_DEFAULT_VERSION}}"
@@ -712,14 +712,28 @@ EOF
 #       generation table: v2 must bake "latest" or the server port hashes)
 #   BUILD_JOBS (int): bun/turbo concurrency
 #   CACHE (string): host cache dir; source tree + bun store cached
+#   DL (string): host dir holding the integrity-verified official binary
+#   RESOLVED_HASH (string): tag hash; keys the downloaded binary + web cache
 #   OC_SRC_IMG (string): image name committed when complete
 # Outputs:
 #   Commits ${OC_SRC_IMG} with /usr/local/bin/opencode
 # ---------------------------------------------------------------------------
 build_ocbin_source() {
-  local container release_tag
+  local container release_tag oc_web_dir="" web_env_line=""
   release_tag="${OPENCODE_TAG}"
   ocbin_source_layout
+
+  # v2.6.1 no longer compiles the Web UI in-container: build.ts requires a
+  # prebuilt Rune Web bundle (index.html, boot.js, app.js, app_bg.wasm) via
+  # OPENCODE_WEB_DIR or packages/desktop/target/web, and --skip-web-ui only
+  # embeds an empty archive. Materialize the release's own bundle from the
+  # integrity-verified official binary (the AppArchive embedded in it), cache
+  # it on the host keyed by the resolved tag hash, and point the build at it.
+  if [ "${OPENCODE_API}" = "v2" ]; then
+    oc_web_dir="${CACHE}/opencode_web/${RESOLVED_HASH}"
+    web_env_line="export OPENCODE_WEB_DIR=\"/mnt/host_cache/opencode_web/${RESOLVED_HASH}\""
+    ensure_ocbin_v2_binary "${release_tag}" "${DL}/${RESOLVED_HASH}"
+  fi
 
   # 0. toolchain: the tag's own bun pin decides the base image. A failed host
   #    lookup falls back to OC_BUN_FALLBACK and lets the post-checkout assert
@@ -764,6 +778,22 @@ build_ocbin_source() {
   #    the image (stale cache / moved tag / fallback guess)
   assert_bun_matches_tag "${CACHE}/opencode_src/repo"
 
+  # 2b. v2 only: extract the Rune Web bundle embedded in the verified official
+  #     binary into the host cache once per resolved tag hash. The helper is
+  #     copied in so the build image needs no repo mount or extra tooling;
+  #     node:zlib's brotliDecompressSync works under both Bun and Node.
+  if [ -n "${oc_web_dir}" ]; then
+    if [ ! -f "${oc_web_dir}/index.html" ] || [ ! -f "${oc_web_dir}/boot.js" ] || \
+      [ ! -f "${oc_web_dir}/app.js" ] || [ ! -f "${oc_web_dir}/app_bg.wasm" ]; then
+      info "==> Extracting embedded Rune Web bundle from ${release_tag} binary..."
+      buildah copy "$container" "${REPO_ROOT}/apps/opencode/extract-web-assets.mjs" /tmp/extract-web-assets.mjs
+      buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- \
+        bun /tmp/extract-web-assets.mjs \
+        "/mnt/host_cache/opencode_dl/${RESOLVED_HASH}/opencode" \
+        "/mnt/host_cache/opencode_web/${RESOLVED_HASH}"
+    fi
+  fi
+
   # 3. install + build. OPENCODE_VERSION and OPENCODE_CHANNEL are the same two
   #    variables both generations read for the baked-in version/channel; the
   #    channel is what decides the server port, so it comes from the table
@@ -781,6 +811,7 @@ build_ocbin_source() {
     export OPENCODE_CHANNEL=${OC_CHANNEL}
     export HUSKY=0
     export BUN_CONFIG_MAX_WORKERS=${BUILD_JOBS}
+    ${web_env_line}
     $(ocbin_source_install_cmds)
     $(ocbin_source_build_cmds)
     chmod +x ${OC_SRC_OUT}
@@ -829,21 +860,30 @@ ocbin_source_layout() {
 #   It only chmods node-pty's prebuilt spawn-helper and no-ops when hoisted.
 #   --frozen-lockfile makes the workspace resolve from the tag's own bun.lock
 #   instead of re-resolving, so a rebuild of the same hash is byte-stable.
+#   @opencode/pty (0.6.1 in v2.6.1) ships per-platform optional deps
+#   (@opencode/pty-linux-x64-gnu); a normal host install pulls the linux-x64
+#   glibc package that resolveOpencodePty() embeds.
 #
 # v2 build: packages/cli/script/build.ts is a single Bun.build + --compile of
-#   src/index.ts into a self-contained executable. Three flags matter:
+#   src/index.ts into a self-contained executable. Flags that matter:
 #     --single       build only the host platform/arch (linux-x64), so the
 #                    result is one binary instead of twelve.
 #     --skip-install do not let build.ts run its own
-#                    `bun install --os=* --cpu=*` of every platform's
-#                    @opentui/core and @opencode-ai/pty. The install above
-#                    already put the host-platform packages in place:
-#                    @opencode-ai/pty is a plain dependency of packages/cli,
-#                    so it pulled @opencode-ai/pty-linux-x64-gnu, which is what
-#                    resolveOpencodePty() embeds.
-#     (no --skip-web-ui) the solidjs/vite build of packages/app runs and its
-#                    brotli-compressed output is baked into the executable as
-#                    the web UI asset archive.
+#                    `bun install --os=* --cpu=* --libc=*` of every platform's
+#                    @opentui/core and @opencode/pty. The install above already
+#                    put the host-platform packages in place, and --single only
+#                    compiles the host target, so the all-platform install is
+#                    wasted network + disk.
+#     (no --skip-web-ui) v2.6.1 moved the Web UI to Rune Web. build.ts calls
+#                    buildAppArchive(), which requires a prebuilt bundle in
+#                    OPENCODE_WEB_DIR (or packages/desktop/target/web); passing
+#                    --skip-web-ui embeds an empty archive and leaves the
+#                    server with no UI. build_ocbin_source extracts the
+#                    release's embedded AppArchive into opencode_web/<hash>
+#                    and exports OPENCODE_WEB_DIR before this run.
+#   ripgrep 16.0.0 is downloaded and sha256-checked by resolveRipgrep() during
+#   the build, and the models snapshot is compiled from the committed
+#   packages/core/src/models-dev/snapshot.txt in the checked-out tag.
 #   Output lands in packages/cli/dist/cli-linux-x64/bin/opencode -- note the
 #   directory is cli-linux-x64, not opencode-linux-x64 (build.ts rewrites the
 #   target name before writing).
@@ -890,17 +930,14 @@ ocbin_source_build_cmds() {
 #   v1 -- GitHub Releases. The release for the tag carries
 #   opencode-linux-x64.tar.gz with a sha256 `.digest`, checked with sha256sum.
 #
-#   v2 -- npm. A v2 tag never gets a GitHub Release: releases/tags/v2.x.y is a
-#   404, and no workflow creates one (publish.yml pushes npm and one ghcr image;
-#   release-github-action.yml only bumps github-v* tags for the legacy v1
-#   action). The npm launcher opencode-ai does not track v2 either -- its latest
-#   dist-tag tracks v1 (1.19.4). v2 ships as the per-platform package
-#   @opencode/cli-linux-x64, whose registry manifest carries a sha512
-#   dist.integrity for the tarball. Same guarantee, different authority.
+#   v2 -- npm. A v2 tag now has a GitHub Release too, but the binary contract
+#   we verify is the per-platform npm package @opencode/cli-linux-x64, whose
+#   registry manifest carries a sha512 dist.integrity for the tarball. The
+#   legacy npm launcher opencode-ai still tracks v1 (1.19.4); v2 ships as
+#   @opencode/cli-*. Same guarantee, different authority.
 # Globals:
-#   OPENCODE_TAG (string): release tag whose binary is downloaded
-#   LATEST_VERSION (string): version of that release (npm path)
-#   OC_DEFAULT_VERSION (string): fallback version (npm path)
+#   OPENCODE_TAG (string): release tag whose binary is downloaded; v2 derives
+#       the npm version from this tag itself
 #   RESOLVED_HASH (string): tag hash; names the per-hash DL subdir
 #   DL (string): host dir holding downloaded release tarballs
 #   OC_BIN_IMG (string): image name committed when complete
@@ -959,17 +996,42 @@ fetch_ocbin_v1() {
 }
 
 # ---------------------------------------------------------------------------
+# ensure_ocbin_v2_binary(<release_tag>, <download_dir>)
+#
+# Description: makes sure the integrity-verified official linux-x64 binary for
+#   <release_tag> exists at <download_dir>/opencode. Source builds use it only
+#   as the carrier of the release's embedded Rune Web bundle, so they share
+#   the binary build's download cache instead of keeping a second copy of the
+#   ~270 MB executable.
+# Globals:
+#   (none)
+# Outputs:
+#   Ensures <download_dir>/opencode is executable
+# ---------------------------------------------------------------------------
+ensure_ocbin_v2_binary() {
+  local release_tag="$1" download_dir="$2"
+  mkdir -p "${download_dir}"
+  if [ ! -x "${download_dir}/opencode" ]; then
+    fetch_ocbin_v2 "${release_tag}" "${download_dir}"
+  fi
+  chmod +x "${download_dir}/opencode"
+}
+
+# ---------------------------------------------------------------------------
 # fetch_ocbin_v2(<release_tag>, <download_dir>)
 #
-# Description: downloads the @opencode/cli-linux-x64 tarball for a v2 version
-#   and verifies it against the sha512 dist.integrity the npm registry
-#   publishes, then lifts the single bin/opencode out of it.
+# Description: downloads the @opencode/cli-linux-x64 tarball for the version
+#   named by <release_tag> and verifies it against the sha512 dist.integrity
+#   the npm registry publishes, then lifts the single bin/opencode out of it.
 #
 #   The package name is not a free choice -- publish.ts derives it from the
 #   build target (@opencode/cli- + the linux-x64 target), so a package that
-#   resolves for v2.0.22 is proof the release pipeline produced that version.
+#   resolves for the release tag is proof the release pipeline produced that
+#   version. The version is derived from the tag itself rather than
+#   LATEST_VERSION/OC_DEFAULT_VERSION so a pinned tag build cannot fetch a
+#   different version's binary.
 # Globals:
-#   LATEST_VERSION, OC_DEFAULT_VERSION (string): version to fetch
+#   (none)
 # Outputs:
 #   Extracts <download_dir>/opencode
 # Returns:
@@ -981,7 +1043,7 @@ fetch_ocbin_v2() {
   local pkg version manifest tarball tarball_url integrity
 
   pkg="@opencode/cli-linux-x64"
-  version="${LATEST_VERSION:-$OC_DEFAULT_VERSION}"
+  version="${release_tag#v}"
   tarball="${download_dir}/${pkg##*/}-${version}.tgz"
 
   info "==> Resolving pinned binary integrity (${pkg}@${version})..."
@@ -1657,9 +1719,9 @@ require_payload() {
 # ---------------------------------------------------------------------------
 compose_server() {
   local stack="$1" src="$2" tail="$3" container ocbin_image python_path_prefix config_source
-  config_source="${REPO_ROOT}/build/opencode/config/${OPENCODE_API:-v1}/opencode.jsonc"
+  config_source="${REPO_ROOT}/build/opencode/config/${OPENCODE_API:-v2}/opencode.jsonc"
   if [ ! -f "${config_source}" ]; then
-    error "No opencode config for API generation '${OPENCODE_API:-v1}': ${config_source}"
+    error "No opencode config for API generation '${OPENCODE_API:-v2}': ${config_source}"
     exit 1
   fi
   # Both stacks build FROM pydex now, so there is exactly one Python in the

@@ -1,20 +1,25 @@
 {
-  "provider": {
-    "nano-gpt": {
-      "options": { "apiKey": "{file:/run/secrets/fortress/nanogpt}" },
-      "whitelist": [
-        "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-v4-pro-0813",
-        "moonshotai/kimi-k3.1-pro",
-        "google/gemini-4-neon"
-      ]
+  "providers": {
+    "nano-gpt-allowlist": {
+      "canonical": "nano-gpt",
+      "name": "NanoGPT",
+      "settings": { "apiKey": "{file:/run/secrets/fortress/nanogpt}" },
+      "models": {
+        "deepseek/deepseek-v4.1-flash": {},
+        "deepseek/deepseek-v4-pro-0813": {},
+        "moonshotai/kimi-k3.1-pro": {},
+        "google/gemini-4-neon": {}
+      }
     }
   },
-  "model": "nano-gpt/deepseek/deepseek-v4.1-flash",
-  "small_model": "nano-gpt/deepseek/deepseek-v4.1-flash",
-  "agent": {
-    "plan": { "model": "nano-gpt/moonshotai/kimi-k3.1-pro" },
-    "build": { "model": "nano-gpt/deepseek/deepseek-v4.1-flash" }
+  "policies": [
+    { "action": "provider.use", "resource": "nano-gpt", "effect": "deny" }
+  ],
+  "model": "nano-gpt-allowlist/deepseek/deepseek-v4.1-flash",
+  "agents": {
+    "title": { "model": "nano-gpt-allowlist/deepseek/deepseek-v4.1-flash" },
+    "plan": { "model": "nano-gpt-allowlist/moonshotai/kimi-k3.1-pro" },
+    "build": { "model": "nano-gpt-allowlist/deepseek/deepseek-v4.1-flash" }
   },
   "mcp": {
     "servers": {
