@@ -11,9 +11,9 @@ and two optional mail bridges:
 | `davmail` (optional) | DavMail — local SMTP/IMAP gateway to Exchange/Office 365 |
 
 Because the pod shares a single network namespace, `aerc-ui` and `aerc-sync`
-reach the Proton bridge on `127.0.0.1` — SMTP on `25`, IMAP on `143`. The bridge
-port-forwards those to its own internal `1025`/`1143` via `socat`. None of the
-bridge ports are published to the host; only the pod's own containers use it.
+reach the Proton bridge directly on `127.0.0.1` — SMTP on `1025`, IMAP on
+`1143`. None of the bridge ports are published to the host; only the pod's own
+containers use it.
 
 The Proton bridge is built **from source** (only trusting Proton's official
 `ProtonMail/proton-bridge` source plus the vendored entrypoint in
@@ -168,8 +168,7 @@ Verify the bridge is up on the pod's SMTP/IMAP sockets:
 
 ```bash
 podman exec -it aerc-bridge /bin/bash -c 'netstat -ltpn'
-# expect socat on 0.0.0.0:25 and 0.0.0.0:143
-# and the bridge on 127.0.0.1:1025 and 127.0.0.1:1143
+# expect the bridge listening on 127.0.0.1:1025 and 127.0.0.1:1143
 podman ps   # aerc-bridge should report (healthy)
 ```
 
@@ -182,8 +181,8 @@ are unchanged and keep connecting directly to their own servers.
 
 ```ini
 [Proton]
-source = imap+ln://your_account@proton.me@127.0.0.1:143
-outgoing = smtp+ln://your_account@proton.me@127.0.0.1:25
+source = imap+ln://your_account@proton.me@127.0.0.1:1143
+outgoing = smtp+ln://your_account@proton.me@127.0.0.1:1025
 from = Your Name <your_account@proton.me>
 ```
 
@@ -192,7 +191,7 @@ from = Your Name <your_account@proton.me>
 ```ini
 IMAPAccount Proton
 Host 127.0.0.1
-Port 143
+Port 1143
 User your_account@proton.me
 Pass <the password from `info`>
 
