@@ -14,5 +14,5 @@ http:
         - hsts-headers@file
         - secure-headers@file
       tls:
-        certResolver: stepca
+        certResolver: stepca-ecc
       service: tang@file

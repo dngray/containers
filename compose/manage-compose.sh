@@ -87,8 +87,13 @@ up-build)
   ;;
 
 traefik-build)
-  info "==> Building edge proxy assets: traefik..."
-  run_compose "traefik" "up" "--build"
+  _commit="${TRAEFIK_COMMIT:-$(git ls-remote https://github.com/traefik/traefik.git refs/heads/master | cut -f1)}"
+  [ -n "${_commit}" ] || { error "Error: unable to resolve Traefik master commit."; exit 1; }
+  info "==> Building edge proxy assets: traefik (${_commit})..."
+  run_privileged env TRAEFIK_COMMIT="${_commit}" "${CMD}" compose \
+    --env-file "${REPO_ROOT}/${ENV_FILE}" \
+    -f "${REPO_ROOT}/compose/traefik/compose.yml" \
+    up --build -d
   ;;
 
 tang-build)
