@@ -141,10 +141,15 @@ crowdin-clean:
 davmail:
     ./apps/davmail/davmail.sh run
 
-# Build Davmail container
+# Open DavMail workstation UI to authenticate or refresh the OAuth token (X11/Xwayland)
 [group('podman')]
-davmail-build:
-    ./apps/davmail/davmail.sh build
+davmail-interactive:
+    ./apps/davmail/davmail.sh interactive
+
+# Build Davmail container (empty = pinned upstream version)
+[group('podman')]
+davmail-build version="":
+    DAVMAIL_VERSION="{{version}}" ./apps/davmail/davmail.sh build
 
 # Remove Davmail container and image
 [group('podman')]
