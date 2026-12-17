@@ -30,6 +30,20 @@ resolve_version() {
   fi
 }
 
+optional_unit_installed() {
+  systemctl --user cat "$1" >/dev/null 2>&1
+}
+
+start_optional_unit() {
+  if ! optional_unit_installed "$1"; then
+    warn "==> Optional service $1 is not installed; skipping."
+    return 0
+  fi
+  if ! systemctl --user start "$1"; then
+    warn "==> Optional service $1 failed to start; continuing without it."
+  fi
+}
+
 build_images() {
   resolve_version
 
@@ -62,14 +76,18 @@ start)
 
   # Optional Proton bridge: auto-start once it has bridge state on disk.
   if [ -d "${HOME}/.local/share/mail/.config/protonmail" ]; then
-    systemctl --user start aerc-bridge.service
+    start_optional_unit aerc-bridge.service
   fi
 
   # Optional Exchange/O365 gateway: opt-in by installing the config file.
   if [ -f "${HOME}/.config/davmail/davmail.properties" ]; then
-    info "==> Preparing and starting optional DavMail bridge..."
-    "${REPO_ROOT}/apps/davmail/davmail.sh" pod-prepare
-    systemctl --user start davmail.service
+    if optional_unit_installed davmail.service; then
+      info "==> Preparing and starting optional DavMail bridge..."
+      "${REPO_ROOT}/apps/davmail/davmail.sh" pod-prepare
+      start_optional_unit davmail.service
+    else
+      warn "==> Optional davmail.service is not installed; skipping DavMail bridge."
+    fi
   fi
 
   printf "Waiting for aerc-ui container to verify execution context..."
