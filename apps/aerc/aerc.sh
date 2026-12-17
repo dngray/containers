@@ -60,6 +60,18 @@ start)
   systemctl --user start aerc-mail-pod.service
   systemctl --user start aerc-ui.service aerc-sync.service
 
+  # Optional Proton bridge: auto-start once it has bridge state on disk.
+  if [ -d "${HOME}/.local/share/mail/.config/protonmail" ]; then
+    systemctl --user start aerc-bridge.service
+  fi
+
+  # Optional Exchange/O365 gateway: opt-in by installing the config file.
+  if [ -f "${HOME}/.config/davmail/davmail.properties" ]; then
+    info "==> Preparing and starting optional DavMail bridge..."
+    "${REPO_ROOT}/apps/davmail/davmail.sh" pod-prepare
+    systemctl --user start davmail.service
+  fi
+
   printf "Waiting for aerc-ui container to verify execution context..."
   until [ "$(podman container inspect -f '{{.State.Running}}' aerc-ui 2>/dev/null)" = "true" ]; do
     printf "."
@@ -77,6 +89,8 @@ start)
 stop)
   info "==> Gracefully tearing down Aerc Mail Pod Architecture..."
   # Stopping the pod infrastructure service cascades down and safely kills all child containers
+  systemctl --user stop davmail.service 2>/dev/null || true
+  systemctl --user stop aerc-bridge.service 2>/dev/null || true
   systemctl --user stop aerc-mail-pod.service
   systemctl --user reset-failed
   info "==> Mail Fortress Offline."

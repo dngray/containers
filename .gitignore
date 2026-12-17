@@ -27,6 +27,7 @@ compose/vaultwarden/vault.env
 container_data.json
 apps/crowdin/.env
 systemd/aerc/aerc-bridge.container
+systemd/aerc/davmail.container
 systemd/aerc/aerc-sync.container
 systemd/aerc/aerc-ui.container
 systemd/snapclient/snapclient.container

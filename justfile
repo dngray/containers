@@ -82,7 +82,7 @@ template:
 clean:
     ./bin/gomplate-clean
 
-# Open mail client cluster pod (UI, sync, Proton bridge)
+# Open mail client cluster pod (UI, sync, optional Proton/DavMail bridges)
 [group('podman')]
 aerc:
     ./apps/aerc/aerc.sh start
@@ -140,6 +140,17 @@ crowdin-clean:
 [group('podman')]
 davmail:
     ./apps/davmail/davmail.sh run
+
+# Start the optional DavMail container in the aerc pod (config required)
+[group('podman')]
+davmail-pod:
+    ./apps/davmail/davmail.sh pod-prepare
+    systemctl --user start davmail.service
+
+# Start the optional Proton bridge container (first run creates its state)
+[group('podman')]
+aerc-bridge:
+    systemctl --user start aerc-bridge.service
 
 # Open DavMail workstation UI to authenticate or refresh the OAuth token (X11/Xwayland)
 [group('podman')]

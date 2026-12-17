@@ -1,22 +1,48 @@
 # Aerc Mail Pod
 
-The `aerc-mail.pod` is a net-shared Podman pod holding three containers:
+The `aerc-mail.pod` is a net-shared Podman pod holding two core containers
+and two optional mail bridges:
 
 | Container | Role |
 |---|---|
 | `aerc-ui` | Interactive aerc TUI (reads/writes mail over IMAP/SMTP, notmuch, gopass) |
 | `aerc-sync` | Headless mbsync + goimapnotify automation daemon |
-| `aerc-bridge` | Proton Mail Bridge — local SMTP/IMAP gateway to your Proton account |
+| `aerc-bridge` (optional) | Proton Mail Bridge — local SMTP/IMAP gateway to your Proton account |
+| `davmail` (optional) | DavMail — local SMTP/IMAP gateway to Exchange/Office 365 |
 
 Because the pod shares a single network namespace, `aerc-ui` and `aerc-sync`
-reach the bridge on `127.0.0.1` — SMTP on `25`, IMAP on `143`. The bridge
+reach the Proton bridge on `127.0.0.1` — SMTP on `25`, IMAP on `143`. The bridge
 port-forwards those to its own internal `1025`/`1143` via `socat`. None of the
 bridge ports are published to the host; only the pod's own containers use it.
 
-The bridge is built **from source** (only trusting Proton's official
+The Proton bridge is built **from source** (only trusting Proton's official
 `ProtonMail/proton-bridge` source plus the vendored entrypoint in
 `build/aerc-bridge/`), pinned to a specific upstream release for
-reproducibility.
+reproducibility. It is optional: `just aerc` starts `aerc-bridge.service`
+automatically once bridge state exists under
+`~/.local/share/mail/.config/protonmail`; for a fresh account, start it once
+with `just aerc-bridge` (or `systemctl --user start aerc-bridge.service`) and
+log in per the first-run section below.
+
+The optional `davmail` container is enabled only when
+`~/.config/davmail/davmail.properties` exists. Install it from
+`apps/davmail/davmail.properties.example` and build the image first
+(`just davmail-build`); `just aerc` then prepares the headless server config
+and starts `davmail.service` in the pod. Because the Proton bridge already owns
+`1025`/`1143` inside the shared pod netns, DavMail's pod profile listens on
+`127.0.0.1:2025` (SMTP) and `127.0.0.1:2143` (IMAP) instead. Point your
+Exchange account at those ports, e.g. in `~/.config/isyncrc`:
+
+```ini
+IMAPAccount Exchange
+Host 127.0.0.1
+Port 2143
+...
+```
+
+and for aerc outgoing mail use `smtp://...@127.0.0.1:2025`. Generate the OAuth
+token first with `just davmail-interactive` on the desktop; the token file is
+shared with the in-pod server.
 
 ## PGP state (Sequoia)
 
@@ -52,18 +78,35 @@ just aerc-build
 just aerc-build 0.22.0
 just aerc-build master
 
-# Start the pod (UI, sync, bridge) and open the TUI
+# Start the pod (UI, sync) and open the TUI
 just aerc
 ```
 
-Stop everything with `just aerc-down`.
+Optional Proton bridge on first run (or whenever bridge state does not exist yet):
+
+```bash
+just aerc-bridge
+```
+
+Optional Exchange/Office 365 gateway:
+
+```bash
+cp apps/davmail/davmail.properties.example ~/.config/davmail/davmail.properties
+just davmail-build
+just davmail-interactive   # authenticate once on the desktop
+just aerc                  # auto-starts davmail.service when config exists
+```
+
+Stop everything with `just aerc-down` (also exits the bridge services if
+running).
 
 ## First run: log in to your Proton account
 
-The bridge starts automatically on container launch, but on first run it has no
-account and the bridge will exit waiting for interactive setup. Only **one**
-bridge instance can run at a time, so stop the supervised one first, then open
-the interactive CLI:
+The bridge starts once `just aerc-bridge` has been run (and subsequently with
+`just aerc` once state exists), but on first run it has no account and the
+bridge will exit waiting for interactive setup. Only **one** bridge instance
+can run at a time, so stop the supervised one first, then open the interactive
+CLI:
 
 ```bash
 podman exec -it aerc-bridge /bin/bash
