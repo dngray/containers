@@ -4,7 +4,7 @@ services:
     extends:
       file: ../_common/app.yml
       service: app
-    image: registry.${DOMAIN}/library/smallstep/step-ca:latest
+    image: docker.io/smallstep/step-ca:latest
     container_name: stepca
     read_only: true
     cap_add:
@@ -19,7 +19,7 @@ services:
     extends:
       file: ../_common/app.yml
       service: app
-    image: docker.io/smallstep/step-ca
+    image: docker.io/smallstep/step-ca:latest
     container_name: stepca-rsa
     read_only: true
     cap_add:
@@ -35,7 +35,7 @@ services:
     extends:
       file: ../_common/app.yml
       service: app
-    image: registry.${DOMAIN}/library/smallstep/step-ca:latest
+    image: docker.io/smallstep/step-ca:latest
     container_name: stepca-ecc
     read_only: true
     cap_add:
