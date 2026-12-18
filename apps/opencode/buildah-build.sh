@@ -31,6 +31,13 @@
 #                                   collections, staged in /ansible-layer
 #   devtools      latest            agent validation/debug toolchain, merged from
 #                                   the layer's own /usr,/etc,/var
+#   rune-web-builder latest         pwsh + rustup + node: the toolchain web.ps1
+#                                   needs (channel/wasm-bindgen pins are read
+#                                   from the tag, not from here)
+#   rune-web      <hash>            Rune Web bundle built from the tag's own
+#                                   packages/desktop by upstream's web.ps1;
+#                                   mounted as OPENCODE_WEB_DIR for v2 source
+#                                   builds (binary variants carry it already)
 #
 # Variant  matrix (STACK x SRC) -> which layers final images pick:
 #   full + source   pydex + mcp + ansible + pgassets + rusttools + ocbin-source (default)
@@ -241,7 +248,7 @@ v1)
   OC_CHANNEL="prod"
   ;;
 v2)
-  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.1}"
+  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.3}"
   # MUST be a channel whose defaultPort() is 0xc0de (49374). service-config.ts
   # returns 0xc0de only for latest|dev|beta|next and otherwise HASHES the
   # channel name into 10000-59999, so baking v1's "prod" here would silently
@@ -257,7 +264,7 @@ esac
 
 # Offline floor only. Used when the tag's package.json cannot be fetched; the
 # post-checkout assert still decides whether that guess was right. Both pinned
-# baselines (v1.19.4, v2.6.1) declare bun@1.4.4.
+# baselines (v1.19.4, v2.6.3) declare bun@1.4.4.
 OC_BUN_FALLBACK="docker.io/oven/bun:1.4.4-debian"
 
 : "${OPENCODE_TAG:=v${LATEST_VERSION:-$OC_DEFAULT_VERSION}}"
@@ -283,11 +290,32 @@ UVBIN_IMG="${NS}/uvbin:latest"
 # therefore calls require_payload() before merging either of these -- that is
 # what turns the remaining case into a named cause instead of a smoke test
 # failing with "ruff: command not found".
+# These four are additionally given a MUTABLE :latest alias by latest_alias()
+# so they can be named without knowing the tuple in force. The alias never
+# feeds a build: compose pins the version tag above, so a stale :latest cannot
+# make it merge the wrong tree.
 MCP_IMG="${NS}/mcp:${PYVER}"
 DEVTOOLS_IMG="${NS}/devtools:latest"
 ANSIBLE_IMG="${NS}/ansible:${PYVER}"
 OC_SRC_IMG="${NS}/ocbin-source:${RESOLVED_HASH}"
 OC_BIN_IMG="${NS}/ocbin-binary:${RESOLVED_HASH}"
+# Rune Web is built from source, not lifted out of a prebuilt binary. The
+# builder layer carries the desktop crate's toolchain (pwsh, rustup, wasm32,
+# wasm-bindgen-cli) and the bundler layer carries the finished `web/` tree,
+# both keyed by the resolved tag hash so a bump rebuilds them and nothing else.
+RUNE_BUILDER_IMG="${NS}/rune-web-builder:latest"
+RUNE_WEB_IMG="${NS}/rune-web:${RESOLVED_HASH}"
+# Host-side cache + metrics for the Rune Web build. Kept beside opencode_src
+# so the bundle survives a rebuild of the bundler layer and the recorded
+# resource measurements survive everything.
+RUNE_CACHE="${CACHE}/rune_web"
+# Cargo download cache (registry + git checkouts). A host path: the builder
+# layer keeps CARGO_HOME at /root/.cargo -- rustup refuses to run otherwise --
+# and these two subdirectories of it are what gets bind-mounted over the host
+# copies, so only the container-side destination is a mount path.
+CARGO_HOME_CACHE="${RUNE_CACHE}/cargo"
+RUNE_TARGET_DIR="${RUNE_CACHE}/target"
+RUNE_CACHE_MOUNT="/mnt/host_cache/rune_web"
 SERVER_IMG="${NS}/opencode-server"
 TUI_IMG="${NS}/opencode-tui"
 
@@ -315,6 +343,23 @@ mkdir -p "${DL}" "${STAGE}" "${CACHE}/apt_cache/partial"
 selinux_cache_guard() {
   [ "$(getenforce 2>/dev/null || echo Disabled)" = Enforcing ] || return 0
   cache_label=$(stat -c '%C' "${CACHE}" 2>/dev/null || true)
+  # MLS categories (s0:c299,c646) are per-container. A directory carrying them
+  # is invisible to any OTHER container: the build sees a missing file, not an
+  # AVC, and the message it produces blames the payload. A cache root can pick
+  # them up when a container creates a subdirectory and something later copies
+  # with -a, so reject it here and name the fix.
+  case "${cache_label}" in
+  *:c[0-9]*,c[0-9]*)
+    error "SELinux: ${CACHE} carries MLS categories (${cache_label}), which pin it to one container."
+    item "Other build containers then cannot read it, and the failure looks like a missing file."
+    item "Strip the categories (restorecon alone will NOT: the label already matches):"
+    info "  sudo chcon -R -t container_file_t ${REPO_ROOT}/build/opencode/cache"
+    item "This is the one condition the build cannot repair itself: the cache root is"
+    item "already mounted into every layer run, so clearing it needs a host command."
+    item "Every path BELOW it is created by the build and inherits this label."
+    exit 1
+    ;;
+  esac
   case "${cache_label}" in
   *fortress_src_t*)
     error "SELinux: ${CACHE} is labeled fortress_src_t, which container_t (the build domain) cannot access."
@@ -325,6 +370,7 @@ selinux_cache_guard() {
     ;;
   esac
 }
+
 selinux_cache_guard
 
 # ---------------------------------------------------------------------------
@@ -339,6 +385,31 @@ selinux_cache_guard
 # ---------------------------------------------------------------------------
 img_exists() {
   [ -n "$(buildah images -q "$1" 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------------------
+# run_container_init()
+#
+# Description: arms a trap that removes whatever working container the current
+#   build function has created, before the process exits for any reason. A
+#   failed buildh run leaves its container behind, and that container holds the
+#   layer image open -- the next attempt then cannot purge or rebuild the image
+#   ("image is in use by a container") and `ensure` reports it as a cached layer
+#   that is actually unusable.
+#   Callers set LC (and, for functions that also open a source container, LSC)
+#   after `buildah from`; the trap reads them at exit, so it covers every
+#   intermediate failure without a `buildah rm` at each step. `buildah commit
+#   --rm` still removes the container on the happy path; these are best-effort
+#   (|| true) so they never mask the original error.
+# Globals:
+#   LC, LSC (string): container ids created by the calling build function
+# Outputs:
+#   None directly; removes LC/LSC on exit
+# ---------------------------------------------------------------------------
+run_container_init() {
+  LC=""
+  LSC=""
+  trap 'buildah rm "$LC" "${LSC}" >/dev/null 2>&1 || true' EXIT
 }
 
 # ---------------------------------------------------------------------------
@@ -360,7 +431,8 @@ img_exists() {
 #   PUSH_CACHED (int): "1" also re-pushes a layer that was already in the
 #     local cache (set by default on the layers route; NO_PUSH wins)
 # Outputs:
-#   None directly; side effect is a new layer image and an optional push
+#   None directly; side effect is a new layer image, its mutable :latest alias
+#   (see latest_alias), and an optional push of both
 # ---------------------------------------------------------------------------
 ensure() {
   if img_exists "$2"; then
@@ -372,15 +444,26 @@ ensure() {
     if [ "${PUSH_CACHED:-0}" = 1 ] && [ "${NO_PUSH:-0}" != 1 ]; then
       buildah push "$2"
       ok " Pushed layer: $2"
+      # A reused layer re-points its :latest alias too, so the registry never
+      # advertises a tuple older than the one this run pinned.
+      if latest_alias "$2"; then
+        buildah push "${2%:*}:latest"
+        ok " Pushed layer alias: ${2%:*}:latest"
+      fi
     fi
   else
     info "==> Building layer: $1 ($2) [BUILD_JOBS=${BUILD_JOBS}]"
     "build_${1}"
     if [ "${NO_PUSH:-0}" = 1 ]; then
+      latest_alias "$2" || true
       ok " Committed locally (NO_PUSH=1): $2"
     else
       buildah push "$2"
       ok " Pushed layer: $2"
+      if latest_alias "$2"; then
+        buildah push "${2%:*}:latest"
+        ok " Pushed layer alias: ${2%:*}:latest"
+      fi
     fi
   fi
 }
@@ -512,8 +595,10 @@ assert_bun_matches_tag() {
 #   Commits ${BASE_IMG}
 # ---------------------------------------------------------------------------
 build_base() {
+  run_container_init
   local container
   container=$(buildah from docker.io/library/debian:trixie-slim)
+  LC="$container"
   # python3/python3-venv are Debian's 3.13 and stay ONLY to bootstrap
   # build_pydex's sigstore venv -- they are not the image's Python and nothing
   # at runtime resolves to them. Do not drop them, and do not add python3-*
@@ -547,6 +632,12 @@ build_base() {
     useradd -m -u ${HOST_UID} -g 0 -s /bin/bash opencode
     mkdir -p /home/opencode/workspace
     chown -R ${HOST_UID}:0 /home/opencode
+    # useradd -m leaves the home 0755, and the seat's hitting identity is the
+    # HOST uid of whatever host RUNS the image, not the one that baked it. A
+    # tool that creates a dot-dir inside HOME itself (code-index-mcp's
+    # ~/.code_indexer fallback) then fails with EACCES on a foreign-uid bake.
+    # Widen the home once here; compose_server re-asserts it for older layers.
+    chmod 0777 /home/opencode
   "
   buildah commit --rm "$container" "${BASE_IMG}"
 }
@@ -566,8 +657,10 @@ build_base() {
 #   Commits ${TUI_BASE_IMG}
 # ---------------------------------------------------------------------------
 build_tui_base() {
+  run_container_init
   local container
   container=$(buildah from docker.io/library/debian:trixie-slim)
+  LC="$container"
   buildah config --env DEBIAN_FRONTEND=noninteractive "$container"
   buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec "
     set -e
@@ -600,6 +693,109 @@ build_tui_base() {
 }
 
 # ---------------------------------------------------------------------------
+# build_rune_web_builder()
+#
+# Description: toolchain for building the Rune Web bundle from the desktop
+#   crate. Deliberately does NOT pin versions here: rustc, wasm-bindgen-cli and
+#   the wasm target are all read at build time from the tag's own
+#   packages/desktop/{rust-toolchain.toml,Cargo.lock}, so an upstream bump that
+#   moves the Rust channel or wasm-bindgen needs no edit to this script.
+#   That read happens in build_rune_web (the bundler layer, which checks the
+#   tree out); this layer only carries what fetching those pins requires.
+#
+#   Why pwsh and not a port of web.ps1: the script is executed verbatim, as
+#   upstream runs it on their own ubuntu runner. A port would be a fork we own
+#   and would have to be kept in step with a 1,183-line build script whose
+#   asset staging and rune-split manifest handling a partial reimplementation
+#   turns into a silently broken page rather than a failed build.
+#   Binaryen is left to web.ps1's own sha256-pinned download unless WASM_OPT
+#   is set; the fetch needs curl + tar, which are already here.
+# Globals:
+#   CACHE (string): host cache dir; apt debs bound at /mnt/host_cache
+#   APTDROP (string): apt snippet pinning debs to the host cache
+#   RUNE_BUILDER_IMG (string): image name committed when complete
+# Outputs:
+#   Commits ${RUNE_BUILDER_IMG} with pwsh, rustup, node
+# ---------------------------------------------------------------------------
+build_rune_web_builder() {
+  run_container_init
+  local container
+  container=$(buildah from docker.io/library/debian:trixie-slim)
+  LC="$container"
+  buildah config --env DEBIAN_FRONTEND=noninteractive "$container"
+  buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec "
+    set -e
+    mkdir -p /mnt/host_cache/apt_cache/partial
+    ${APTDROP}
+    apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl git jq nodejs tar xz-utils
+
+    # PowerShell 7 from Microsoft's APT repo, declared in deb822 (.sources)
+    # form like the pgdg/LLVM layers in this file.
+    #
+    # The config package is taken for its keyring, not its source list: the
+    # InRelease for microsoft-debian-trixie-prod is signed by EE4D7792F748182B,
+    # while keys/microsoft.asc only carries BC528686B50D79E339D3721CEB3E94ADBE1229CF.
+    # Verifying against the wrong bundle fails as 'Missing key ...' (sqv), not
+    # as a bad signature, which reads like a sources-file problem and is not
+    # one. The package comes over HTTPS from the same host that serves the
+    # repo, so this is no weaker than the key URL next to it.
+    apt-get install -y --no-install-recommends curl gnupg
+    curl -fsSL -o /tmp/packages-microsoft-prod.deb \
+      https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb
+    dpkg -i /tmp/packages-microsoft-prod.deb
+    rm -f /tmp/packages-microsoft-prod.deb
+    tee /etc/apt/sources.list.d/microsoft-prod.sources >/dev/null <<EOF
+Types: deb
+URIs: https://packages.microsoft.com/repos/microsoft-debian-trixie-prod
+Suites: trixie
+Components: main
+Architectures: \$(dpkg --print-architecture)
+Signed-By: /usr/share/keyrings/microsoft-prod.gpg
+EOF
+    # Drop the legacy one-line list: this layer declares the repo itself, in
+    # deb822 form, with the architecture pinned.
+    rm -f /etc/apt/sources.list.d/microsoft-prod.list
+    apt-get update && apt-get install -y --no-install-recommends powershell
+
+    # rustup only; the channel and components come from the tag's
+    # rust-toolchain.toml when cargo first runs inside packages/desktop.
+    # RUSTUP_HOME/CARGO_HOME are pinned explicitly rather than left to default:
+    # the PATH below is absolute, so nothing here may depend on a later run's HOME.
+    export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
+    curl --proto '=https' --tlsv1.3 -sSf https://sh.rustup.rs |
+      sh -s -- -y --no-modify-path --default-toolchain none
+    # The installer puts rustup in $CARGO_HOME/bin, which this layer has
+    # overridden to /root/.cargo. Check there first, then fall back to the
+    # conventional paths, so a future move of the installer's target does not
+    # fail the build for a path guess.
+    for rustup_dir in /root/.cargo/bin /root/.rustup/bin /usr/local/bin; do
+      if [ -x \$rustup_dir/rustup ]; then
+        \$rustup_dir/rustup --version
+        break
+      fi
+    done
+    if [ ! -x /root/.cargo/bin/rustup ]; then
+      echo 'rustup was not installed where this layer expects it (/root/.cargo/bin).' >&2
+      echo 'List /root/.cargo/bin and /root/.rustup/bin to see where it landed.' >&2
+      ls -la /root/.cargo/bin /root/.rustup/bin 2>&1 || true
+      exit 1
+    fi
+  "
+  # The toolchain is installed as root and lives under /root, so both the binary
+  # dir and the rustup/cargo homes are baked into the image env. This is a
+  # fallback, not the load-bearing part: `buildah run` does not reliably apply a
+  # committed image env to its shell, which is why build_rune_web sets PATH
+  # itself rather than trusting this. CARGO_HOME is rebound to the host cache
+  # there too, so the toolchain install lands the same way for root and for the
+  # bundle build.
+  buildah config --env RUSTUP_HOME=/root/.rustup "$container"
+  buildah config --env CARGO_HOME=/mnt/host_cache/rune_web/cargo "$container"
+  buildah config --env PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$container"
+  buildah commit --rm "$container" "${RUNE_BUILDER_IMG}"
+}
+
+# ---------------------------------------------------------------------------
 # build_pydex()
 #
 # Description: installs CPython into /opt/python-<PYVER> from a sigstore
@@ -619,8 +815,10 @@ build_tui_base() {
 #   Commits ${PYDEX_IMG}; adds /usr/local/bin/python3 + python<PYVER> symlinks
 # ---------------------------------------------------------------------------
 build_pydex() {
+  run_container_init
   local container python_tarball python_sigstore_bundle
   container=$(buildah from "${BASE_IMG}")
+  LC="$container"
   python_tarball="Python-${PYVER}.tar.xz"
   python_sigstore_bundle="Python-${PYVER}.tar.xz.sigstore"
   buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec "
@@ -696,6 +894,14 @@ EOF
 #   base image that tag declares. The source tree and bun dependency cache live
 #   on the host so repeat runs are incremental (git fetch + no-op install).
 #
+#   v2 additionally compiles the Web UI in: build.ts calls buildAppArchive(),
+#   which requires a prebuilt Rune Web bundle (index.html, boot.js, app.js,
+#   app_bg.wasm) under OPENCODE_WEB_DIR or packages/desktop/target/web, and
+#   --skip-web-ui embeds an empty archive instead (a server with no UI). The
+#   bundle comes from the rune-web layer, built from the tag's own
+#   packages/desktop sources by upstream's web.ps1 -- not lifted out of a
+#   prebuilt binary -- and is bound at /mnt/host_cache/opencode_web/<hash>.
+#
 #   Two toolchain steps, not one: the tag's packageManager is read on the host
 #   BEFORE the container exists (oc_bun_image_for -- the container is created
 #   FROM that bun image), then assert_bun_matches_tag re-reads the same field
@@ -719,20 +925,21 @@ EOF
 #   Commits ${OC_SRC_IMG} with /usr/local/bin/opencode
 # ---------------------------------------------------------------------------
 build_ocbin_source() {
-  local container release_tag oc_web_dir="" web_env_line=""
+  run_container_init
+  local container release_tag web_env_line="" oc_web_dir=""
   release_tag="${OPENCODE_TAG}"
   ocbin_source_layout
 
-  # v2.6.1 no longer compiles the Web UI in-container: build.ts requires a
-  # prebuilt Rune Web bundle (index.html, boot.js, app.js, app_bg.wasm) via
-  # OPENCODE_WEB_DIR or packages/desktop/target/web, and --skip-web-ui only
-  # embeds an empty archive. Materialize the release's own bundle from the
-  # integrity-verified official binary (the AppArchive embedded in it), cache
-  # it on the host keyed by the resolved tag hash, and point the build at it.
+  # v2.6.x no longer compiles the Web UI in-container: build.ts requires a
+  # prebuilt Rune Web bundle. It comes from the rune-web layer (already built
+  # and published by the layers route), staged into the host cache so this
+  # layer's build mounts it the same way it mounts the bun cache.
+  #
+  # The staged path is captured rather than re-derived: the env line must name
+  # where the copy actually landed, not a second guess at the same string.
   if [ "${OPENCODE_API}" = "v2" ]; then
-    oc_web_dir="${CACHE}/opencode_web/${RESOLVED_HASH}"
+    oc_web_dir=$(rune_web_for_ocbin_source)
     web_env_line="export OPENCODE_WEB_DIR=\"/mnt/host_cache/opencode_web/${RESOLVED_HASH}\""
-    ensure_ocbin_v2_binary "${release_tag}" "${DL}/${RESOLVED_HASH}"
   fi
 
   # 0. toolchain: the tag's own bun pin decides the base image. A failed host
@@ -749,6 +956,7 @@ build_ocbin_source() {
   info "==> bun toolchain for ${release_tag}: ${OC_BUN_IMAGE}"
 
   container=$(buildah from "${OC_BUN_IMAGE}")
+  LC="$container"
   buildah config --env HOME=/mnt/host_cache/bun "$container"
   buildah config --env NODE_OPTIONS=--max-old-space-size=4096 "$container"
 
@@ -778,19 +986,37 @@ build_ocbin_source() {
   #    the image (stale cache / moved tag / fallback guess)
   assert_bun_matches_tag "${CACHE}/opencode_src/repo"
 
-  # 2b. v2 only: extract the Rune Web bundle embedded in the verified official
-  #     binary into the host cache once per resolved tag hash. The helper is
-  #     copied in so the build image needs no repo mount or extra tooling;
-  #     node:zlib's brotliDecompressSync works under both Bun and Node.
+  # 2b. v2: prove the staged bundle is visible from INSIDE this container at the
+  #     exported path, before a twenty-minute compile can fail on it. A label
+  #     mismatch shows up here as a plain missing file, which is the whole point
+  #     of checking: the same absence three steps later is reported by build.ts
+  #     as a broken bundle with no hint about why.
   if [ -n "${oc_web_dir}" ]; then
-    if [ ! -f "${oc_web_dir}/index.html" ] || [ ! -f "${oc_web_dir}/boot.js" ] || \
-      [ ! -f "${oc_web_dir}/app.js" ] || [ ! -f "${oc_web_dir}/app_bg.wasm" ]; then
-      info "==> Extracting embedded Rune Web bundle from ${release_tag} binary..."
-      buildah copy "$container" "${REPO_ROOT}/apps/opencode/extract-web-assets.mjs" /tmp/extract-web-assets.mjs
-      buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- \
-        bun /tmp/extract-web-assets.mjs \
-        "/mnt/host_cache/opencode_dl/${RESOLVED_HASH}/opencode" \
-        "/mnt/host_cache/opencode_web/${RESOLVED_HASH}"
+    info "==> Checking staged Rune Web bundle is visible in-container..."
+    # The failure this catches is a host-side staging problem (incomplete copy,
+    # or a label/MLS-category mismatch that makes the tree invisible to THIS
+    # container), so name the host path, its label and the fix instead of only
+    # the asset name -- "not visible in-container" alone sends you looking at
+    # the bundle build, which is not where the cause is.
+    if ! buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec '
+      set -e
+      for asset in index.html boot.js app.js app_bg.wasm; do
+        [ -s "/mnt/host_cache/opencode_web/'"${RESOLVED_HASH}"'/$asset" ] || {
+          echo "missing: $asset" >&2
+          exit 1
+        }
+      done
+    '; then
+      error "Rune Web bundle is not visible inside the build container."
+      error "  host path: ${oc_web_dir}"
+      error "  label:     $(stat -c '%C' "${oc_web_dir}" 2>/dev/null || echo unknown)"
+      error "  contents:  $(find "${oc_web_dir}" -type f 2>/dev/null | wc -l) files"
+      error ""
+      error "Nothing here needs a manual host step: this is a cache/build mismatch,"
+      error "not a label to fix by hand. The bundle is written by build_rune_web"
+      error "directly into the host cache, so rebuild the two layers together:"
+      error "  podman rmi ${RUNE_WEB_IMG} && rm -rf ${oc_web_dir} && just opencode-layers"
+      exit 1
     fi
   fi
 
@@ -819,6 +1045,270 @@ build_ocbin_source() {
     rm -rf /src/opencode
   "
   buildah commit --rm "$container" "${OC_SRC_IMG}"
+}
+
+# ---------------------------------------------------------------------------
+# rune_web_ensure_source()
+#
+# Description: materializes the opencode tag's packages/desktop tree on the
+#   host, so the Rune Web build reads exactly the sources the ocbin layer is
+#   compiled from rather than a second clone of the same tag. Keyed by
+#   RESOLVED_HASH: the tree is replaced whenever the hash moves (a stale
+#   desktop/ from another tag would otherwise build the wrong UI silently).
+#   Cloning writes .git/, which under SELinux is git_t and unreadable from the
+#   build domain, so the checkout is exported as a plain tree afterwards.
+#
+#   Only `packages/` is fetched: a sparse cone over packages/, because the 2.6k
+#   desktop files are the input and the rest of the tag (app images, services,
+#   workflows) is not.
+# Globals:
+#   OPENCODE_TAG (string): tag to check out
+#   RESOLVED_HASH (string): tag hash keying the tree
+#   RUNE_CACHE (string): host cache root for the Rune Web build
+# Outputs:
+#   Writes ${RUNE_CACHE}/src-<hash>/desktop (the tag's packages/desktop tree,
+#   including the dotfiles .cargo/ and .gitignore that cargo relies on)
+# ---------------------------------------------------------------------------
+rune_web_ensure_source() {
+  local dest="${RUNE_CACHE}/src-${RESOLVED_HASH}" tmpname
+  if [ -d "${dest}/desktop" ]; then
+    ok " Rune Web source tree ready: ${dest}/desktop"
+    return 0
+  fi
+  mkdir -p "${RUNE_CACHE}"
+  info "==> Fetching ${OPENCODE_TAG} packages/desktop into ${dest}..."
+  rm -rf "${dest}.tmp" "${dest}"
+  # tarball, not a clone: the tree is then git-free by construction, so no
+  # git_t-labelled .git reaches the build domain under SELinux, and nothing
+  # outside packages/desktop is fetched. Only that subtree is extracted, then
+  # promoted to the final layout.
+  tmpname="$(basename "${dest}.tmp")"
+  curl -fsSL "https://codeload.github.com/anomalyco/opencode/tar.gz/refs/tags/${OPENCODE_TAG}" |
+    tar -xz -C "${RUNE_CACHE}" --one-top-level="${tmpname}" \
+      -f - "opencode-${OPENCODE_TAG#v}/packages/desktop"
+  mkdir -p "${dest}"
+  mv "${dest}.tmp/opencode-${OPENCODE_TAG#v}/packages/desktop" "${dest}/desktop"
+  rm -rf "${dest}.tmp"
+  if [ ! -f "${dest}/desktop/rust-toolchain.toml" ] || [ ! -f "${dest}/desktop/Cargo.lock" ]; then
+    error "Rune Web source tree at ${dest}/desktop is incomplete (no rust-toolchain.toml or Cargo.lock)."
+    rm -rf "${dest}"
+    exit 1
+  fi
+  chmod -R a+rX "${dest}"
+  ok " Rune Web source tree ready: ${dest}/desktop"
+}
+
+# ---------------------------------------------------------------------------
+# build_rune_web()
+#
+# Description: builds the Rune Web bundle (index.html, boot.js, app.js,
+#   app_bg.wasm plus split chunks, i18n, fonts, icons, math, mermaid/spell
+#   wasm, split-manifest.json) from the tag's own packages/desktop sources by
+#   running upstream's scripts/web.ps1 UNMODIFIED, then commits the result as
+#   its own layer. build_ocbin_source mounts this layer and points
+#   OPENCODE_WEB_DIR at it, which is what keeps v2 from needing --skip-web-ui
+#   (that flag embeds an empty archive and ships a server with no UI).
+#
+#   Why a layer and not an in-tree build: the bundle changes only when the tag
+#   does, and a cold build is tens of minutes of fat LTO. As a layer it is
+#   built once per RESOLVED_HASH, published to the registry, and reused by every
+#   variant and every later compose.
+#
+#   Toolchain pins are read from the tag, not from this script: the Rust
+#   channel/components from desktop/rust-toolchain.toml, and wasm-bindgen-cli at
+#   the version Cargo.lock records (web.ps1 refuses to build on a mismatch, so a
+#   bump surfaces as a failed layer rather than a mislabelled bundle).
+#
+#   Both run bodies here are DOUBLE-quoted host strings, so ${...} expands at
+#   build time and every container-side expansion has to be spelled \${...}.
+#   Don't reach for $( ) inside them: the host evaluates it first and the parse
+#   breaks. Where a command substitution is genuinely needed, use a here-doc
+#   with an unquoted delimiter and \$( as the Microsoft repo block does.
+#
+#   OPENCODE_WEB_FAST is upstream's own switch for a faster, larger bundle
+#   (thin LTO, 16 codegen units, no wasm-opt -Oz pass, no .br precompression).
+#   Upstream sets it for every non-"latest" channel; this pipeline builds only
+#   "latest", so it stays 0 -- the full -Oz path, as shipped. Set
+#   OPENCODE_WEB_FAST=1 to trade bundle size for build time; measure-build.sh
+#   stamps which mode a record came from.
+# Globals:
+#   CACHE (string): host cache dir; source tree, cargo caches, metrics
+#   RUNE_CACHE / RUNE_TARGET_DIR / RUNE_CACHE_MOUNT (string): cache layout
+#   RESOLVED_HASH (string): tag hash keying the source tree and the layer
+#   LATEST_VERSION (string): baked into the bundle's build id
+#   OC_CHANNEL (string): bundle channel
+#   BUILD_JOBS (int): cargo parallelism
+#   RUNE_WEB_IMG (string): image name committed when complete
+# Outputs:
+#   Commits ${RUNE_WEB_IMG} with /web/<bundle>
+# ---------------------------------------------------------------------------
+build_rune_web() {
+  run_container_init
+  local container rust_channel bindgen_version
+  rune_web_ensure_source
+  mkdir -p "${RUNE_TARGET_DIR}"
+
+  # Read the tag's pins on the host so the build body can name them without a
+  # second copy of the values living in this file.
+  rust_channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' \
+    "${RUNE_CACHE}/src-${RESOLVED_HASH}/desktop/rust-toolchain.toml" | head -1)
+  bindgen_version=$(awk '/^name = "wasm-bindgen"$/ {found = 1; next}
+    found && /^version = / {gsub(/[",]/, "", $3); print $3; exit}' \
+    "${RUNE_CACHE}/src-${RESOLVED_HASH}/desktop/Cargo.lock")
+  if [ -z "${rust_channel}" ] || [ -z "${bindgen_version}" ]; then
+    error "Could not read the Rust toolchain pins from ${OPENCODE_TAG}:"
+    error "  rust-toolchain.toml channel='${rust_channel}' Cargo.lock wasm-bindgen='${bindgen_version}'"
+    exit 1
+  fi
+  info "==> Rune Web toolchain for ${OPENCODE_TAG}: rust ${rust_channel}, wasm-bindgen ${bindgen_version}"
+
+  container=$(buildah from "${RUNE_BUILDER_IMG}")
+  LC="$container"
+  # CARGO_HOME stays where the builder layer installed the toolchain
+  # (/root/.cargo) for the whole of this layer. rustup refuses to run when
+  # CARGO_HOME is not the prefix it was installed into ("rustup is not
+  # installed at ..."), so pointing it at the host cache here -- as an earlier
+  # revision did -- breaks every rustup command, not just cargo's downloads.
+  # The download cache is kept on the host by mounting it at cargo's own
+  # subdirectories instead (see the run bodies below), and the built bundle is
+  # what this layer really needs to persist; cargo's cache is a speed-up.
+  buildah config --env CARGO_BUILD_JOBS="${BUILD_JOBS}" "$container"
+  buildah config --env RUSTUP_HOME=/root/.rustup "$container"
+  buildah config --env CARGO_HOME=/root/.cargo "$container"
+  buildah config --env RUSTUP_TOOLCHAIN="${rust_channel}" "$container"
+  # The rust-toolchain.toml this tree declares would otherwise spawn a second
+  # download of the same channel: this layer installs it explicitly just below,
+  # and the desktop tree has no sibling toolchain file (the one under
+  # tools/terminal-wasm/ targets a crate this build never compiles).
+  buildah config --env RUSTUP_AUTO_INSTALL=0 "$container"
+  # The run bodies below are DOUBLE-quoted host strings, so ${...} expands at
+  # build time and every container-side expansion must be spelled \${...}. An
+  # unescaped $( ) is a host-side command substitution and breaks the parse.
+  #
+  # Keep cargo's registry/git downloads on the host so a second tag does not
+  # refetch them, without moving CARGO_HOME (see the comment above). Two
+  # separate mounts, each under the toolchain prefix rustup was installed into.
+  # Host paths, not the in-container ${CARGO_HOME_MOUNT}: that is where the
+  # mount points to *inside* the container, and mkdir on it here fails outside
+  # a rootless user namespace.
+  mkdir -p "${CARGO_HOME_CACHE}/registry" "${CARGO_HOME_CACHE}/git"
+  buildah run --volume "${CACHE}:/mnt/host_cache" \
+    --volume "${CARGO_HOME_CACHE}/registry:/root/.cargo/registry" \
+    --volume "${CARGO_HOME_CACHE}/git:/root/.cargo/git" \
+    "$container" -- bash -ec "
+    set -e
+    cd /mnt/host_cache/rune_web/src-${RESOLVED_HASH}/desktop
+    # buildah starts this shell without the committed image env, so PATH is
+    # set explicitly. CARGO_HOME must match the prefix rustup was installed
+    # into (/root/.cargo) or rustup refuses to run at all.
+    export RUSTUP_HOME=/root/.rustup
+    export CARGO_HOME=/root/.cargo
+    # Both prefixes the installer has used across versions: CARGO_HOME/bin
+    # (current) and RUSTUP_HOME/bin (older). Missing rustup is reported by
+    # name, since the alternative is a bare 'command not found' with no next
+    # step.
+    export PATH=/root/.cargo/bin:/root/.rustup/bin:\$PATH
+    if ! command -v rustup >/dev/null 2>&1; then
+      echo 'rustup is missing from ${RUNE_BUILDER_IMG}; the builder layer is stale or its install failed.' >&2
+      echo 'Purge it and rebuild: podman rmi ${RUNE_BUILDER_IMG} && just opencode-layers' >&2
+      exit 1
+    fi
+    rustup toolchain install ${rust_channel} --profile minimal \
+      --component clippy --component rustfmt
+    rustup target add wasm32-unknown-unknown --toolchain ${rust_channel}
+    cargo install wasm-bindgen-cli --version ${bindgen_version} --locked
+    wasm-bindgen --version
+  "
+
+  # The measured build. web.ps1 resolves rune-cli from the Cargo checkout (it
+  # derives the path from cargo metadata), stages the i18n/font/icon assets,
+  # runs rune split + wasm-bindgen + wasm-opt + web-warm, then Brotli-packs the
+  # result. -NoServe because this is a build, not a preview.
+  buildah copy "$container" "${REPO_ROOT}/apps/opencode/measure-build.sh" /usr/local/bin/measure-build
+  buildah run --volume "${CACHE}:/mnt/host_cache" \
+    --volume "${CARGO_HOME_CACHE}/registry:/root/.cargo/registry" \
+    --volume "${CARGO_HOME_CACHE}/git:/root/.cargo/git" \
+    "$container" -- bash -ec "
+    set -e
+    export HOME=/root
+    # The same toolchain env the install run used. Pinned here rather than read
+    # from the committed image env because a stale builder image may lack it.
+    export RUSTUP_HOME=/root/.rustup
+    export CARGO_HOME=/root/.cargo
+    export PATH=/root/.cargo/bin:\$PATH
+    export OPENCODE_VERSION=\"${LATEST_VERSION:-$OC_DEFAULT_VERSION}\"
+    export OPENCODE_CHANNEL=${OC_CHANNEL}
+    export OPENCODE_WEB_FAST=${OPENCODE_WEB_FAST:-0}
+    export CARGO_TARGET_DIR=${RUNE_CACHE_MOUNT}/target
+    chmod +x /usr/local/bin/measure-build
+    cd /mnt/host_cache/rune_web/src-${RESOLVED_HASH}/desktop
+    # RUNE_CLI is deliberately NOT set: web.ps1 derives rune-cli's location from
+    # cargo metadata and builds it from the checked-out rune rev. Pointing it at
+    # a hardcoded path would have failed here (nothing builds that binary).
+    # TARGET_DIR/ARTIFACT_DIR are passed explicitly: they default to relative
+    # paths, which record nothing from inside a container, and an empty disk
+    # column is worse than no column.
+    TARGET_DIR=${RUNE_CACHE_MOUNT}/target ARTIFACT_DIR=${RUNE_CACHE_MOUNT}/opencode_web/${RESOLVED_HASH} \\
+      measure-build ${RUNE_CACHE_MOUNT}/build-metrics-${RESOLVED_HASH}.txt -- \\
+      pwsh scripts/web.ps1 -NoServe -Out ${RUNE_CACHE_MOUNT}/opencode_web/${RESOLVED_HASH}
+  "
+  # The bundle lands straight in the host cache, written by this container run,
+  # and is verified HERE on the host -- no throwaway mount, no second container,
+  # and no host-side repair step needed. .fc labels
+  # build/opencode/cache(/.*)? container_file_t:s0; the next container inherits
+  # the creating process's context through the bind mount, so the two runs that
+  # matter (this one writing, the ocbin build reading) agree by construction.
+  # Buildah rewrites the mount's SELinux context when it shares one.
+  local _web="${CACHE}/opencode_web/${RESOLVED_HASH}" _f _n=0
+  for _f in index.html boot.js app.js app_bg.wasm; do
+    [ -s "${_web}/${_f}" ] || {
+      error "Rune Web bundle is missing ${_web}/${_f}"
+      error "web.ps1 -Out did not write the expected tree; see the build log above."
+      exit 1
+    }
+  done
+  _n=$(find "${_web}" -type f | wc -l)
+  [ "${_n}" -ge 4 ] || {
+    error "Rune Web bundle at ${_web} has only ${_n} files"
+    exit 1
+  }
+  ok " Rune Web bundle written to ${_web} (${_n} files)"
+  buildah commit --rm "$container" "${RUNE_WEB_IMG}"
+}
+
+# ---------------------------------------------------------------------------
+# rune_web_for_ocbin_source()
+#
+# Description: resolves the Rune Web bundle mount for a v2 source build. The
+#   bundle is written directly into the host cache by build_rune_web, so this
+#   only has to check it is there and complete. Nothing is copied out of the
+#   layer and no container is opened: an earlier revision mounted the committed
+#   layer into a throwaway container and cp'd the tree out, which is what let a
+#   per-container MLS category ride along and made the tree invisible to the
+#   next container. Prints the host-visible directory holding the bundle.
+# Globals:
+#   RUNE_WEB_IMG (string): committed bundle layer, named in the failure message
+#   CACHE (string): host cache root
+#   RESOLVED_HASH (string): tags the directory
+# Outputs:
+#   Prints the bundle directory to stdout; exits 1 when it is absent/incomplete
+# ---------------------------------------------------------------------------
+rune_web_for_ocbin_source() {
+  # NOTE: only this function may print to stdout -- the caller captures stdout
+  # as the staged path, so a log line here would corrupt it.
+  local dest="${CACHE}/opencode_web/${RESOLVED_HASH}" missing="" asset
+  for asset in index.html boot.js app.js app_bg.wasm; do
+    [ -s "${dest}/${asset}" ] || missing="${missing} ${asset}"
+  done
+  if [ -n "$missing" ]; then
+    error "Rune Web bundle is missing at ${dest}:${missing}"
+    error "It is written by build_rune_web; the layer ${RUNE_WEB_IMG} exists but"
+    error "the host cache does not carry its output, so the bundle layer and the"
+    error "cache disagree. Rebuild both:"
+    error "  podman rmi ${RUNE_WEB_IMG} && rm -rf ${dest} && just opencode-layers"
+    exit 1
+  fi
+  printf '%s\n' "${dest}"
 }
 
 # ---------------------------------------------------------------------------
@@ -959,6 +1449,7 @@ build_ocbin_binary() {
   chmod +x "${download_dir}/opencode"
 
   container=$(buildah from scratch)
+  LC="$container"
   buildah copy "$container" "${download_dir}/opencode" /usr/local/bin/opencode
   buildah config --env OPENCODE_BINARY=1 "$container"
   buildah commit --rm "$container" "${OC_BIN_IMG}"
@@ -1095,6 +1586,7 @@ fetch_ocbin_v2() {
 build_pgassets() {
   local container
   container=$(buildah from "${BASE_IMG}")
+  LC="$container"
   buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec "
     set -e
     apt-get update && apt-get install -y --no-install-recommends gnupg lsb-release
@@ -1154,6 +1646,7 @@ build_pgassets() {
 build_rusttools() {
   local container
   container=$(buildah from docker.io/library/debian:trixie-slim)
+  LC="$container"
   buildah config --env DEBIAN_FRONTEND=noninteractive "$container"
   buildah config --env HOME=/root "$container"
   buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec "
@@ -1214,6 +1707,7 @@ build_rusttools() {
 #     /usr/local/bin/{yq,gomplate,hadolint,age,age-keygen,age-plugin-batchpass}
 # ---------------------------------------------------------------------------
 build_gobin() {
+  run_container_init
   local container hadolint_asset hadolint_dir
   hadolint_asset="hadolint-linux-x86_64"
   hadolint_dir="${DL}/hadolint-${HADOLINT_VERSION}"
@@ -1235,6 +1729,7 @@ build_gobin() {
   fi
 
   container=$(buildah from docker.io/library/golang:latest)
+  LC="$container"
   buildah config --env HOME=/root "$container"
   buildah config --env GOPATH=/mnt/host_cache/go "$container"
   buildah config --env GOMODCACHE=/mnt/host_cache/go/pkg/mod "$container"
@@ -1287,9 +1782,12 @@ build_gobin() {
 #   Commits ${UVBIN_IMG} containing /uv and /uvx at the rootfs root
 # ---------------------------------------------------------------------------
 build_uvbin() {
+  run_container_init
   local source_container container
   source_container=$(buildah from ghcr.io/astral-sh/uv:latest)
+  LSC="$source_container"
   container=$(buildah from scratch)
+  LC="$container"
   buildah copy --from="$source_container" "$container" /uv /uvx /
   buildah rm "$source_container"
   buildah commit --rm "$container" "${UVBIN_IMG}"
@@ -1325,9 +1823,12 @@ build_uvbin() {
 #   identical pydex /opt the finals already carry.
 # ---------------------------------------------------------------------------
 build_mcp() {
+  run_container_init
   local uv_container container
   container=$(buildah from "${PYDEX_IMG}")
+  LC="$container"
   uv_container=$(buildah from "${UVBIN_IMG}")
+  LSC="$uv_container"
   buildah copy --from="$uv_container" "$container" /uv /uvx /bin/
   buildah rm "$uv_container"
   buildah config --env HOME=/home/opencode "$container"
@@ -1438,8 +1939,10 @@ build_mcp() {
 #   Commits ${DEVTOOLS_IMG} with the toolchain installed in the rootfs
 # ---------------------------------------------------------------------------
 build_devtools() {
+  run_container_init
   local container
   container=$(buildah from "${BASE_IMG}")
+  LC="$container"
   buildah config --env DEBIAN_FRONTEND=noninteractive "$container"
   # ansible/ansible-core/ansible-lint are deliberately NOT here. They come from
   # the uv-managed environment in build_ansible so they run against pydex
@@ -1503,9 +2006,12 @@ build_devtools() {
 #   Commits ${ANSIBLE_IMG} with /ansible-layer staged
 # ---------------------------------------------------------------------------
 build_ansible() {
+  run_container_init
   local container uv_container
   container=$(buildah from "${PYDEX_IMG}")
+  LC="$container"
   uv_container=$(buildah from "${UVBIN_IMG}")
+  LSC="$uv_container"
   buildah copy --from="$uv_container" "$container" /uv /uvx /bin/
   buildah rm "$uv_container"
   buildah config --env HOME=/home/opencode "$container"
@@ -1644,6 +2150,7 @@ merge_payload() {
   local container="$1" layer_image="$2" source_rootfs_path="$3" target_rootfs_path="$4"
   local source_container source_rootfs target_rootfs
   source_container=$(buildah from "$layer_image")
+  LSC="$source_container"
   source_rootfs=$(buildah mount "$source_container")
   target_rootfs=$(buildah mount "$container")
   mkdir -p "$(dirname "${target_rootfs}${target_rootfs_path}")"
@@ -1651,6 +2158,35 @@ merge_payload() {
   buildah umount "$container"
   buildah umount "$source_container"
   buildah rm "$source_container"
+}
+
+# ---------------------------------------------------------------------------
+# latest_alias(<layer_image>)
+#
+# Description: points the layer's :latest tag at the version-bound image that
+#   was just committed, and remembers the pair for the push in ensure(). The
+#   payload layers (pydex/mcp/ansible/pgassets) are tagged by the interpreter or
+#   upstream version they were built against -- that is what stops a PYVER bump
+#   from reusing a foreign-python layer -- but a bare `pydex:3.15.3` is awkward
+#   to name by hand. :latest is a MUTABLE alias to whichever is current, never
+#   a substitute for the version tag: compose still pins the version, and a
+#   stale :latest cannot make it merge the wrong tree.
+# Args:
+#   $1  layer_image (string): version-bound image just committed
+# Returns:
+#   0 when a :latest alias was tagged, 1 when the layer is already on :latest
+# Outputs:
+#   buildah tag <repo>:<version> <repo>:latest
+# ---------------------------------------------------------------------------
+latest_alias() {
+  local layer="$1" alias
+  case "$layer" in
+  *:*) alias="${layer%:*}:latest" ;;
+  *) return 1 ;;
+  esac
+  # A layer already on :latest is not version-bound; nothing to alias.
+  [ "$alias" = "$layer" ] && return 1
+  buildah tag "$layer" "$alias"
 }
 
 # ---------------------------------------------------------------------------
@@ -1677,6 +2213,7 @@ require_payload() {
   local image="$1" path missing="" container rootfs
   shift
   container=$(buildah from "$image")
+  LC="$container"
   rootfs=$(buildah mount "$container")
   for path in "$@"; do
     [ -e "${rootfs}${path}" ] || missing="${missing} ${path}"
@@ -1718,6 +2255,7 @@ require_payload() {
 #   Commits ${SERVER_IMG}:latest (or :<tail>) + version tag; prints ok
 # ---------------------------------------------------------------------------
 compose_server() {
+  run_container_init
   local stack="$1" src="$2" tail="$3" container ocbin_image python_path_prefix config_source
   config_source="${REPO_ROOT}/build/opencode/config/${OPENCODE_API:-v2}/opencode.jsonc"
   if [ ! -f "${config_source}" ]; then
@@ -1730,6 +2268,7 @@ compose_server() {
   # at runtime resolves to it: python_path_prefix puts /opt/python-${PYVER}/bin
   # ahead of /usr/bin, and /usr/local/bin/python3 is a symlink to the same.
   container=$(buildah from "${PYDEX_IMG}")
+  LC="$container"
   python_path_prefix="/opt/python-${PYVER}/bin:"
   ocbin_image=$(ocbin_for "$src")
 
@@ -1807,7 +2346,8 @@ compose_server() {
   fi
   buildah run "$container" -- bash -ec "
     mkdir -p /home/opencode/.local/share/opencode /home/opencode/.local/state/opencode \
-      /home/opencode/.cache/opencode /home/opencode/.config/opencode /home/opencode/.npm
+      /home/opencode/.cache/opencode /home/opencode/.cache/tmp \
+      /home/opencode/.config/opencode /home/opencode/.npm
     chown -R ${HOST_UID}:0 /home/opencode
     chmod -R g=u /home/opencode
     # uid-agnostic runtime state: the fortress may run the container with
@@ -1818,8 +2358,13 @@ compose_server() {
     # execute bits under .local are preserved (X only adds x to dirs).
     chmod -R o+X /home/opencode
     chmod -R o+rwX /home/opencode/.local/share/opencode /home/opencode/.local/state/opencode \
-      /home/opencode/.cache/opencode /home/opencode/.config/opencode /home/opencode/workspace \
+      /home/opencode/.cache/opencode /home/opencode/.cache/tmp \
+      /home/opencode/.config/opencode /home/opencode/workspace \
       /home/opencode/.npm
+    # The home itself stays writable for any identity: a tool falling back to a
+    # dot-dir in HOME (code-index-mcp's ~/.code_indexer) must not hit EACCES
+    # because the seat's uid differs from the one this image was baked as.
+    chmod o+rwx /home/opencode
     # ...and the XDG roots themselves must be writable, not just their
     # children: .local/.config/.cache land root-owned from the layer merges
     # and MCP servers (lean-ctx among them) mkdir their OWN state dir under
@@ -1867,7 +2412,12 @@ compose_server() {
   buildah copy "$container" "${REPO_ROOT}/apps/opencode/mcp-smoke.py" /tmp/mcp-smoke.py
   buildah run "$container" -- python3 /tmp/mcp-smoke.py \
     /home/opencode/.config/opencode/opencode.json "${OPENCODE_API:-v2}"
-  buildah run "$container" -- rm -f /tmp/mcp-smoke.py
+  # Everything this run staged or spawned lands under /tmp, which is committed
+  # into the image. Remove it all: a /tmp baked by THIS host's root is unusable
+  # to a seat running under a different uid, and code-index-mcp would fall
+  # through gettempdir() to ~/.code_indexer. mcp-smoke keeps its scratch TMPDIR
+  # inside its own temp root, so this is belt-and-braces for older trees.
+  buildah run "$container" -- rm -rf /tmp/mcp-smoke.py /tmp/mcp-smoke-* /tmp/code_indexer
   buildah config --user opencode "$container"
   buildah config --workingdir /home/opencode/workspace "$container"
   buildah config --entrypoint '["opencode"]' "$container"
@@ -1902,8 +2452,10 @@ compose_server() {
 #   Commits ${TUI_IMG}:latest (or :<tail>) + version tag
 # ---------------------------------------------------------------------------
 compose_tui() {
+  run_container_init
   local src="$1" tail="$2" container ocbin_image
   container=$(buildah from "${TUI_BASE_IMG}")
+  LC="$container"
   ocbin_image=$(ocbin_for "$src")
   merge_payload "$container" "$ocbin_image" /usr/local/bin/opencode /usr/local/bin/opencode
 
@@ -1950,6 +2502,11 @@ compose_tui() {
 # ---------------------------------------------------------------------------
 ensure_all_layers() {
   local stack="$1" src="$2"
+  # One cleanup trap for the whole run. ensure() calls build_<layer>() functions
+  # that each arm run_container_init for their own container; this outer trap
+  # covers a failure between layers (a push, say) that leaves no container of
+  # its own.
+  run_container_init
   ensure base "${BASE_IMG}"
   ensure tui_base "${TUI_BASE_IMG}"
   ensure uvbin "${UVBIN_IMG}"
@@ -1961,6 +2518,15 @@ ensure_all_layers() {
   ensure mcp "${MCP_IMG}"
   ensure ansible "${ANSIBLE_IMG}"
   ensure devtools "${DEVTOOLS_IMG}"
+  # Rune Web is only consumed by a v2 source build (buildAppArchive needs the
+  # bundle); every other variant either has no v2 config or embeds the bundle
+  # in its pinned binary already. Building it here keeps the ordering
+  # explicit: build_ocbin_source mounts a bundle that the layers route has
+  # already committed and published.
+  if [ "${src}" = source ] && [ "${OPENCODE_API:-v2}" = v2 ]; then
+    ensure rune_web_builder "${RUNE_BUILDER_IMG}"
+    ensure rune_web "${RUNE_WEB_IMG}"
+  fi
   if [ "${stack}" = full ]; then
     ensure rusttools "${RUST_IMG}"
     ensure pgassets "${PGA_IMG}"

@@ -447,6 +447,46 @@ rm -rf "$DIFF_HOME"
 unset PLAN_HOME
 
 # ---------------------------------------------------------------------------
+# 3a. Seat scratch: TMPDIR is a mount, never the image's /tmp
+#
+# code-index-mcp (codebase_memory) resolves its settings dir from
+# tempfile.gettempdir(). An image's /tmp belongs to the host that baked it, so a
+# seat running under a different HOST_UID falls through os.access(W_OK) to
+# ~/.code_indexer and dies with EACCES. The seat must point TMPDIR at a host
+# bind instead, or that failure returns the moment an image is built elsewhere.
+# ---------------------------------------------------------------------------
+echo
+echo "seat scratch (TMPDIR)"
+# plan() stubs gopass/podman and carries the scratch-relevant paths; the
+# executor's own prep still creates host dirs, as it does on a real launch.
+TMP_HOME=$(mktemp -d)
+PLAN_HOME=$TMP_HOME
+sp_server=$(plan opencode server v2 latest)
+sp_tui=$(plan opencode tui v2 latest)
+
+_check_scratch() {
+  # <description> <plan> -- the TMPDIR env must name the in-jail path that the
+  # host scratch is mounted on (a host path leaking into the env would point
+  # outside the namespace), and that mount must be present in the same plan.
+  case "$2" in *"-e TMPDIR=/home/opencode/.cache/tmp"*) _e=0 ;; *) _e=1 ;; esac
+  case "$2" in
+  *"$TMP_HOME/.cache/fortress/opencode/tmp:/home/opencode/.cache/tmp"*) _b=0 ;;
+  *) _b=1 ;;
+  esac
+  check "$1: TMPDIR points at the host scratch" "$_e"
+  check "$1: scratch is bind-mounted into the jail" "$_b"
+}
+_check_scratch "opencode server" "$sp_server"
+_check_scratch "opencode tui" "$sp_tui"
+
+# The mount source must exist before any real launch: podman aborts on a
+# missing bind source, and the executor's own prep is what creates it.
+check "executor creates the scratch dir on the host" \
+  "$([ -d "$TMP_HOME/.cache/fortress/opencode/tmp" ] && echo 0 || echo 1)"
+rm -rf "$TMP_HOME"
+unset PLAN_HOME
+
+# ---------------------------------------------------------------------------
 # 3b. opencode v2 config shape and pinned defaults
 # ---------------------------------------------------------------------------
 echo
@@ -470,20 +510,55 @@ check "v2 config names a protocol for every local MCP server" "$(
     all(.mcp.servers[]; .type == "local" and (.protocol == "2026-07-28" or .protocol == "legacy"))
   ' "$v2cfg" >/dev/null 2>&1 && echo 0 || echo 1
 )"
-check "opencode v2 default version is 2.6.1" "$(
-  grep -Fq 'v2) OC_DEFAULT_VERSION="2.6.1" ;;' "$REPO_ROOT/apps/opencode/opencode.sh" && echo 0 || echo 1
+check "opencode v2 default version is 2.6.3" "$(
+  grep -Fq 'v2) OC_DEFAULT_VERSION="2.6.3" ;;' "$REPO_ROOT/apps/opencode/opencode.sh" && echo 0 || echo 1
 )"
-check "buildah v2 default version is 2.6.1" "$(
-  grep -Fq 'OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.1}"' "$REPO_ROOT/apps/opencode/buildah-build.sh" && echo 0 || echo 1
+check "buildah v2 default version is 2.6.3" "$(
+  grep -Fq 'OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.3}"' "$REPO_ROOT/apps/opencode/buildah-build.sh" && echo 0 || echo 1
 )"
 check "buildah defaults OPENCODE_API to v2" "$(
   grep -Fq 'OPENCODE_API="${OPENCODE_API:-v2}"' "$REPO_ROOT/apps/opencode/buildah-build.sh" && echo 0 || echo 1
 )"
-check "v2 source build wires extracted Rune Web assets" "$(
-  grep -Fq 'extract-web-assets.mjs' "$REPO_ROOT/apps/opencode/buildah-build.sh" &&
-    grep -Fq 'OPENCODE_WEB_DIR=' "$REPO_ROOT/apps/opencode/buildah-build.sh" &&
-    ! grep -Fq -- '--skip-web-ui' <(grep -v '^[[:space:]]*#' "$REPO_ROOT/apps/opencode/buildah-build.sh") &&
+# Rune Web is built from the tag's own desktop sources by upstream's own
+# script, and committed as its own layer. A vendored bundle extracted from the
+# prebuilt binary is what this replaced, so its helper must not come back.
+buildah_src="$REPO_ROOT/apps/opencode/buildah-build.sh"
+buildah_code=$(grep -v '^[[:space:]]*#' "$buildah_src")
+check "v2 source build consumes the rune-web layer" "$(
+  printf '%s\n' "$buildah_code" | grep -Fq 'rune_web_for_ocbin_source' &&
+    printf '%s\n' "$buildah_code" | grep -Fq 'OPENCODE_WEB_DIR=' &&
+    printf '%s\n' "$buildah_code" | grep -Fq 'ensure rune_web "${RUNE_WEB_IMG}"' &&
     echo 0 || echo 1
+)"
+check "Rune Web bundle is not extracted from the prebuilt binary" "$(
+  if [ -e "$REPO_ROOT/apps/opencode/extract-web-assets.mjs" ] ||
+    printf '%s\n' "$buildah_code" | grep -Fq 'extract-web-assets'; then
+    echo 1
+  else
+    echo 0
+  fi
+)"
+check "Rune Web build runs upstream web.ps1 unmodified" "$(
+  printf '%s\n' "$buildah_code" | grep -Fq 'pwsh scripts/web.ps1 -NoServe' && echo 0 || echo 1
+)"
+check "Rune Web toolchain pins are read from the tag" "$(
+  printf '%s\n' "$buildah_code" | grep -Fq 'desktop/rust-toolchain.toml' &&
+    printf '%s\n' "$buildah_code" | grep -Fq 'desktop/Cargo.lock' &&
+    echo 0 || echo 1
+)"
+check "v2 source build never passes --skip-web-ui" "$(
+  if printf '%s\n' "$buildah_code" | grep -Fq -- '--skip-web-ui'; then echo 1; else echo 0; fi
+)"
+check "Rune Web build is wrapped in measure-build" "$(
+  if printf '%s\n' "$buildah_code" | grep -Fq 'measure-build ${RUNE_CACHE_MOUNT}/build-metrics-' &&
+    [ -x "$REPO_ROOT/apps/opencode/measure-build.sh" ]; then
+    echo 0
+  else
+    echo 1
+  fi
+)"
+check "measure-build records the web_fast mode it measured" "$(
+  grep -Fq 'web_fast=${WEB_FAST}' "$REPO_ROOT/apps/opencode/measure-build.sh" && echo 0 || echo 1
 )"
 
 # ---------------------------------------------------------------------------

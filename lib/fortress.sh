@@ -181,7 +181,8 @@ fortress_prepare_dirs() {
     ;;
   opencode)
     mkdir -p "$FORTRESS_CONFIG/opencode/share" \
-      "$FORTRESS_CONFIG/opencode/state"
+      "$FORTRESS_CONFIG/opencode/state" \
+      "$FORTRESS_CACHE/opencode/tmp"
     ;;
   goose)
     mkdir -p "$FORTRESS_CONFIG/goose"

@@ -37,18 +37,30 @@ fi
 
 F_JAIL_HOME="/home/opencode"
 F_JAIL_WORK="$F_JAIL_HOME/workspace/$REL_PATH"
+# Scratch lives beside the XDG cache, never in the image's /tmp. Layers are
+# committed with the building host's /tmp baked in (compose_server runs the MCP
+# smoke as root), and a different HOST_UID makes that tree unwritable for the
+# seat. code-index-mcp then falls through os.access(W_OK) on gettempdir() to
+# ~/.code_indexer -- a dot-dir in a 0755 home -- and dies with
+# `PermissionError: [Errno 13] ... '/home/opencode/.code_indexer'`. The cache
+# bind below arrives under the invoking identity regardless of who baked it, so
+# TMPDIR there makes the fallback unreachable. Sibling of the .cache mount, not
+# inside it: nesting would shadow (and hide) the per-agent cache dir.
+F_JAIL_TMP="$F_JAIL_HOME/.cache/tmp"
 F_SECRETS_DIR="${FORTRESS_SECRETS_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fortress/secrets-${PROJECT_ID:-default}}"
 
 F_EXTRA_FLAGS=(
   --pod "$POD_NAME"
   --group-add keep-groups
   -v "$FORTRESS_CACHE/opencode:$F_JAIL_HOME/.cache"
+  -v "$FORTRESS_CACHE/opencode/tmp:$F_JAIL_TMP"
   -v "$FORTRESS_CONFIG/opencode/share:$F_JAIL_HOME/.local/share/opencode"
   -v "$FORTRESS_CONFIG/opencode/state:$F_JAIL_HOME/.local/state/opencode"
   -v "$SEMBLE_CACHE:$F_JAIL_HOME/.semble"
   -v "$TARGET_PATH:$F_JAIL_WORK"
   -w "$F_JAIL_WORK"
   -e "SEMBLE_CACHE_LOCATION=$F_JAIL_HOME/.semble"
+  -e "TMPDIR=$F_JAIL_TMP"
 )
 
 # Per-project DB credentials as dotenv (see apps/fortress/readme.md). Mounted

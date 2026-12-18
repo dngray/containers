@@ -62,7 +62,7 @@ BUILDAH="${REPO_ROOT}/apps/opencode/buildah-build.sh"
 oc_generation_defaults() {
   case "${OPENCODE_API}" in
     v1) OC_DEFAULT_VERSION="1.19.4" ;;
-    v2) OC_DEFAULT_VERSION="2.6.1" ;;
+    v2) OC_DEFAULT_VERSION="2.6.3" ;;
     *)
       error "Error: Unknown OPENCODE_API '${OPENCODE_API}' (expected v1 or v2)."
       exit 1
@@ -107,7 +107,7 @@ latest_v2_tag() {
 #
 #   v1 resolves through the GitHub releases endpoint, filtered to v1.* tags:
 #   upstream now publishes Releases for v2 tags too, and releases/latest can
-#   return a v2 tag (v2.6.1 at the time of writing), so an unfiltered read
+#   return a v2 tag (v2.6.3 at the time of writing), so an unfiltered read
 #   would hand a v2 version/tag to a v1 build. v2 sorts the tag list instead
 #   (see latest_v2_tag()). Either way LATEST_VERSION falls back to
 #   OC_DEFAULT_VERSION (the generation's pinned release) when the lookup fails,
@@ -115,7 +115,7 @@ latest_v2_tag() {
 #   validated rather than to a stale one.
 #
 #   RESOLVED_HASH tries the peeled tag, the plain tag, then HEAD. The peeled
-#   form is what an annotated tag needs (v1.18.34 was one; v1.19.4 and v2.6.1
+#   form is what an annotated tag needs (v1.18.34 was one; v1.19.4 and v2.6.3
 #   are lightweight, so they resolve on the plain-tag branch).
 # Globals:
 #   LATEST_VERSION (string): set if empty; exported for buildah-build.sh

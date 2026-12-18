@@ -21,10 +21,11 @@ the 2026-07-28 revision or known to predate it). The declared era is then
 exercised for real. v1 has only the initialize handshake, so it rejects a
 `2026-07-28` declaration and verifies every server negotiates legacy.
 
-Servers are spawned with a scratch HOME under TMPDIR because some of them
-(semble) start loading their embedding model at startup; nothing from the probe
-may land in the image. Stdlib only: the image's Python is the pydex
-interpreter and this check must not depend on an MCP SDK being importable.
+Servers are spawned with a scratch HOME and TMPDIR under the system temp dir
+because some of them (semble) start loading their embedding model at startup and
+others (code-index-mcp) key their state off `tempfile.gettempdir()`; nothing
+from the probe may land in the image. Stdlib only: the image's Python is the
+pydex interpreter and this check must not depend on an MCP SDK being importable.
 """
 
 import json
@@ -253,7 +254,15 @@ def main(argv):
     root = tempfile.mkdtemp(prefix="mcp-smoke-")
     cwd = os.path.join(root, "work")
     os.makedirs(cwd)
+    # Point TMPDIR inside the scratch root before anything spawns. Without it a
+    # server keying its state off gettempdir() -- code-index-mcp writes
+    # <tmp>/code_indexer -- creates it in the image's own /tmp, which for this
+    # build is the BUILD host's /tmp and is only removed by compose's cleanup
+    # pass. Keeping it in the scratch root makes the removal structural.
+    scratch_tmp = os.path.join(root, "tmp")
+    os.makedirs(scratch_tmp)
     os.environ["HOME"] = root
+    os.environ["TMPDIR"] = scratch_tmp
     os.environ["SEMBLE_CACHE_LOCATION"] = os.path.join(root, ".semble")
     failures = []
     try:
