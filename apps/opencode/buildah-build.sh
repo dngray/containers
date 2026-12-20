@@ -900,7 +900,7 @@ EOF
 #   --skip-web-ui embeds an empty archive instead (a server with no UI). The
 #   bundle comes from the rune-web layer, built from the tag's own
 #   packages/desktop sources by upstream's web.ps1 -- not lifted out of a
-#   prebuilt binary -- and is bound at /mnt/host_cache/opencode_web/<hash>.
+#   prebuilt binary -- and is bound at /mnt/host_cache/rune_web/opencode_web/<hash>.
 #
 #   Two toolchain steps, not one: the tag's packageManager is read on the host
 #   BEFORE the container exists (oc_bun_image_for -- the container is created
@@ -939,7 +939,7 @@ build_ocbin_source() {
   # where the copy actually landed, not a second guess at the same string.
   if [ "${OPENCODE_API}" = "v2" ]; then
     oc_web_dir=$(rune_web_for_ocbin_source)
-    web_env_line="export OPENCODE_WEB_DIR=\"/mnt/host_cache/opencode_web/${RESOLVED_HASH}\""
+    web_env_line="export OPENCODE_WEB_DIR=\"/mnt/host_cache/rune_web/opencode_web/${RESOLVED_HASH}\""
   fi
 
   # 0. toolchain: the tag's own bun pin decides the base image. A failed host
@@ -1001,7 +1001,7 @@ build_ocbin_source() {
     if ! buildah run --volume "${CACHE}:/mnt/host_cache" "$container" -- bash -ec '
       set -e
       for asset in index.html boot.js app.js app_bg.wasm; do
-        [ -s "/mnt/host_cache/opencode_web/'"${RESOLVED_HASH}"'/$asset" ] || {
+        [ -s "/mnt/host_cache/rune_web/opencode_web/'"${RESOLVED_HASH}"'/$asset" ] || {
           echo "missing: $asset" >&2
           exit 1
         }
@@ -1259,7 +1259,12 @@ build_rune_web() {
   # the creating process's context through the bind mount, so the two runs that
   # matter (this one writing, the ocbin build reading) agree by construction.
   # Buildah rewrites the mount's SELinux context when it shares one.
-  local _web="${CACHE}/opencode_web/${RESOLVED_HASH}" _f _n=0
+  # The bundle is written under RUNE_CACHE (${CACHE}/rune_web), because the
+  # build binds ${CACHE} at /mnt/host_cache and -Out names
+  # ${RUNE_CACHE_MOUNT}/opencode_web/<hash>. Keep this in step with
+  # rune_web_for_ocbin_source: reading ${CACHE}/opencode_web here looks one
+  # directory too high and reports a complete bundle as missing.
+  local _web="${RUNE_CACHE}/opencode_web/${RESOLVED_HASH}" _f _n=0
   for _f in index.html boot.js app.js app_bg.wasm; do
     [ -s "${_web}/${_f}" ] || {
       error "Rune Web bundle is missing ${_web}/${_f}"
@@ -1296,7 +1301,7 @@ build_rune_web() {
 rune_web_for_ocbin_source() {
   # NOTE: only this function may print to stdout -- the caller captures stdout
   # as the staged path, so a log line here would corrupt it.
-  local dest="${CACHE}/opencode_web/${RESOLVED_HASH}" missing="" asset
+  local dest="${RUNE_CACHE}/opencode_web/${RESOLVED_HASH}" missing="" asset
   for asset in index.html boot.js app.js app_bg.wasm; do
     [ -s "${dest}/${asset}" ] || missing="${missing} ${asset}"
   done
@@ -1368,9 +1373,9 @@ ocbin_source_layout() {
 #                    buildAppArchive(), which requires a prebuilt bundle in
 #                    OPENCODE_WEB_DIR (or packages/desktop/target/web); passing
 #                    --skip-web-ui embeds an empty archive and leaves the
-#                    server with no UI. build_ocbin_source extracts the
-#                    release's embedded AppArchive into opencode_web/<hash>
-#                    and exports OPENCODE_WEB_DIR before this run.
+#                    server with no UI. build_ocbin_source stages the rune-web
+#                    layer's bundle at rune_web/opencode_web/<hash> and exports
+#                    OPENCODE_WEB_DIR before this run.
 #   ripgrep 16.0.0 is downloaded and sha256-checked by resolveRipgrep() during
 #   the build, and the models snapshot is compiled from the committed
 #   packages/core/src/models-dev/snapshot.txt in the checked-out tag.

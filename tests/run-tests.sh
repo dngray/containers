@@ -560,6 +560,19 @@ check "Rune Web build is wrapped in measure-build" "$(
 check "measure-build records the web_fast mode it measured" "$(
   grep -Fq 'web_fast=${WEB_FAST}' "$REPO_ROOT/apps/opencode/measure-build.sh" && echo 0 || echo 1
 )"
+# build_rune_web writes the bundle under RUNE_CACHE (${CACHE}/rune_web) and
+# rune_web_for_ocbin_source reads it back from there. Both sides of that
+# hand-off must agree, or a complete bundle is reported missing on the host
+# right after web.ps1 succeeds.
+check "Rune Web bundle path is shared between write and read" "$(
+  if printf '%s\n' "$buildah_code" | grep -Fq '${CACHE}/opencode_web/${RESOLVED_HASH}'; then
+    echo 1
+  else
+    printf '%s\n' "$buildah_code" | grep -Fq '${RUNE_CACHE}/opencode_web/${RESOLVED_HASH}' &&
+      printf '%s\n' "$buildah_code" | grep -Fq 'OPENCODE_WEB_DIR=\"/mnt/host_cache/rune_web/opencode_web/' &&
+      echo 0 || echo 1
+  fi
+)"
 
 # ---------------------------------------------------------------------------
 # 4. Workspace path mapping
