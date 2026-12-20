@@ -126,10 +126,25 @@ allow fortress_agent_t fortress_cache_t:dir { manage_dir_perms relabelfrom relab
 # transitions :dir only, so exec'ing a cached binary stays in fortress_agent_t.
 allow fortress_agent_t fortress_cache_t:file { manage_file_perms relabelfrom relabelto map ioctl execute execute_no_trans };
 allow fortress_agent_t fortress_cache_t:lnk_file { manage_lnk_file_perms };
+# Upstream's control socket falls back to $XDG_RUNTIME_DIR (under the cache
+# bind, fortress_cache_t) when HERMES_HOME cannot host a socket; allow the
+# same scoped socket operations there.
+allow fortress_agent_t fortress_cache_t:sock_file { create getattr open read write setattr unlink };
 
-# Fortress config persistence — read/write with map for mmap-based tools
-allow fortress_agent_t fortress_config_t:dir manage_dir_perms;
-allow fortress_agent_t fortress_config_t:file { manage_file_perms map ioctl };
+# Fortress config persistence — read/write with map for mmap-based tools.
+# Hermes keeps its HERMES_HOME under fortress_config_t and its plugin/config
+# install path uses git (creates links) plus shutil.copy2/copytree, which
+# copies the protected security.selinux xattr and therefore needs
+# relabelfrom/relabelto even when preserving the same type. Match the
+# source/cache grants; relabelto on other types (e.g. container_file_t) stays
+# denied so config files cannot be retyped into image content.
+allow fortress_agent_t fortress_config_t:dir { manage_dir_perms relabelfrom relabelto };
+allow fortress_agent_t fortress_config_t:file { manage_file_perms relabelfrom relabelto map ioctl };
+allow fortress_agent_t fortress_config_t:lnk_file { manage_lnk_file_perms relabelfrom relabelto };
+# Hermes gateway control socket lives under HERMES_HOME (fortress_config_t):
+# the gateway creates/binds $HERMES_HOME/gateway.sock and the TUI connects to
+# it (and removes a stale socket). Scoped to that directory's sock_file type.
+allow fortress_agent_t fortress_config_t:sock_file { create getattr open read write setattr unlink };
 
 # Common safe ioctls (TCGETS, FIONCLEX, FIOCLEX, TIOCGWINSZ) for Secureblue ioctl filtering
 allowxperm fortress_agent_t {
@@ -165,6 +180,10 @@ allow fortress_agent_t tmpfs_t:file { execute execute_no_trans map };
 
 allow fortress_agent_t self:fifo_file manage_fifo_file_perms;
 allow fortress_agent_t self:unix_stream_socket create_stream_socket_perms;
+# The Hermes gateway and TUI run as separate containers in the same
+# fortress_agent_t domain and talk over that Unix control socket, so the
+# connectto check is domain-self. No cross-domain connectto is granted.
+allow fortress_agent_t self:unix_stream_socket connectto;
 
 # FIFO to the container runtime KEPT deliberately: podman attach/logs routes
 # opencode's stdio through container_runtime_t pipes; removing this rule denies

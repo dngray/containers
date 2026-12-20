@@ -363,11 +363,29 @@ fortress-selinux-diff:
       diff -u apps/fortress/selinux/v1/selinux-fortress.ports apps/fortress/selinux/v2/selinux-fortress.ports || true; \
     fi
 
+# Pull the upstream Hermes Agent image (tag: latest|stable|main|X.Y.Z)
+[group('agents')]
+hermes-pull tag="latest":
+    ./apps/fortress/hermes-image.sh pull {{tag}}
+
+# Remove a pulled Hermes Agent image
+[group('agents')]
+hermes-clean tag="latest":
+    ./apps/fortress/hermes-image.sh clean {{tag}}
+
 # Print the resolved seat plan without launching anything
+# (variant is the opencode image variant or the Hermes upstream tag)
 [group('agents')]
 fortress-plan agent="opencode" role="server" variant="latest" api="v2":
     FORTRESS_PATH="{{justfile_directory()}}" OPENCODE_VARIANT="{{variant}}" OPENCODE_API="{{api}}" \
+      HERMES_VARIANT="{{variant}}" \
       ./apps/fortress/fortress-exec {{agent}} {{role}} --print-plan
+
+# Print the resolved Hermes seat plan (gateway|tui, tag latest|stable|main|X.Y.Z)
+[group('agents')]
+hermes-plan role="tui" tag="latest":
+    FORTRESS_PATH="{{justfile_directory()}}" HERMES_VARIANT="{{tag}}" \
+      ./apps/fortress/fortress-exec hermes {{role}} --print-plan
 
 # Run the Fortress regression tests
 [group('agents')]

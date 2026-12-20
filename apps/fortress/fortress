@@ -60,11 +60,12 @@ PROJECT_ID=$(basename "$FORTRESS_PATH")
 POD_NAME=$(fortress_pod_name "$PROJECT_ID")
 export POD_NAME
 
-# The opencode server/tui split is chosen by the Zellij layout (it hardcodes
-# both panes), not by an argument here. So the positionals are:
-#   path, seat tool, image variant, API generation.
+# The server/tui split is chosen by the Zellij layout (each mode hardcodes its
+# panes), not by an argument here. So the positionals are:
+#   path, seat tool, image variant or Hermes image tag, API generation.
 MODE=${2:-"opencode"}
-# opencode-only image variant (tag suffix): latest | full-binary | basic-binary
+# opencode image variant (tag suffix): latest | full-binary | basic-binary.
+# For hermes this slot is the upstream image tag: latest | stable | main | X.Y.Z.
 VARIANT=${3:-"latest"}
 # opencode-only API generation: v1 | v2. Orthogonal to the variant; the
 # positional argument wins over $OPENCODE_API. v2 is the default because that is
@@ -73,27 +74,37 @@ VARIANT=${3:-"latest"}
 API=${4:-"${OPENCODE_API:-v2}"}
 
 usage() {
-  echo "Usage: fortress <path> [aider|goose|opencode] [latest|full-binary|basic-binary] [v1|v2]"
+  echo "Usage: fortress <path> [aider|goose|opencode|hermes] [variant-or-tag] [v1|v2]"
+  echo "  opencode: variant latest|full-binary|basic-binary (default latest), API v1|v2 (default v2)"
+  echo "  hermes:   upstream image tag latest|stable|main|X.Y.Z (default latest)"
 }
 
 # ---------------------------------------------------------------------------
 # 2. Fail-fast validation
 # ---------------------------------------------------------------------------
 case "$MODE" in
-aider | goose | opencode) ;;
+aider | goose | opencode | hermes) ;;
 *)
   usage
   exit 1
   ;;
 esac
 
-case "$VARIANT" in
-latest | full-binary | basic-binary) ;;
-*)
-  usage
-  exit 1
-  ;;
-esac
+if [ "$MODE" = "hermes" ]; then
+  if ! fortress_hermes_tag_valid "$VARIANT"; then
+    error "Invalid Hermes image tag '$VARIANT' (expected latest|stable|main|X.Y.Z)."
+    usage
+    exit 1
+  fi
+else
+  case "$VARIANT" in
+  latest | full-binary | basic-binary) ;;
+  *)
+    usage
+    exit 1
+    ;;
+  esac
+fi
 
 case "$API" in
 v1 | v2) ;;
@@ -103,13 +114,15 @@ v1 | v2) ;;
   ;;
 esac
 
-if [ "$MODE" != "opencode" ] && [ "$VARIANT" != "latest" ]; then
+if [ "$MODE" != "opencode" ] && [ "$MODE" != "hermes" ] && [ "$VARIANT" != "latest" ]; then
   warn "Image variant '$VARIANT' only applies to opencode mode; ignoring."
   VARIANT="latest"
 fi
 
-if [ "$MODE" != "opencode" ] && [ "$API" != "v1" ]; then
-  warn "API generation '$API' only applies to opencode mode; ignoring."
+if [ "$MODE" != "opencode" ]; then
+  if [ -n "${4:-}" ] && [ "$API" != "v1" ]; then
+    warn "API generation '$API' only applies to opencode mode; ignoring."
+  fi
   API="v1"
 fi
 
@@ -182,11 +195,19 @@ info "Purging old instances for $POD_NAME..."
 podman pod rm -f -t 0 "$POD_NAME" 2>/dev/null
 
 info "Initializing Fortress Pod (Shared Mode): $POD_NAME"
-podman pod create \
-  --name "$POD_NAME" \
-  --share net \
-  --userns keep-id \
+POD_ARGS=(
+  --name "$POD_NAME"
+  --share net
+  --userns keep-id
   --network bridge
+)
+# Hermes runs its webapp on 9120; publish it on host loopback only. Opencode
+# keeps its pod private (its server binds loopback and is not published).
+if [ "$MODE" = "hermes" ]; then
+  _hermes_webapp_port=$(fortress_hermes_webapp_port)
+  POD_ARGS+=(-p "127.0.0.1:${_hermes_webapp_port}:${_hermes_webapp_port}")
+fi
+podman pod create "${POD_ARGS[@]}"
 
 # ---------------------------------------------------------------------------
 # 6. Credentials
@@ -198,20 +219,20 @@ podman pod create \
 # ---------------------------------------------------------------------------
 info "Unlocking fortress credentials..."
 
-# HTTP Basic auth username is fixed to `opencode`: v2.6.1 hardcodes it in
-# packages/server/src/auth.ts (the old OPENCODE_SERVER_USERNAME variable is no
-# longer read), and v1 defaults to the same string. Only the password is env
-# configurable, so no username variable is exported to seat panes.
-# Pre-flight only: this proves the store is readable at launch so a locked or
-# missing entry fails here rather than inside a seat pane. The value itself is
-# discarded — fortress-exec re-fetches it per pane, so it never reaches the
-# zellij session environment.
-gopass show ai/opencode-server-pass >/dev/null || {
-  error "Could not read the server password from the secret store."
-  exit 1
-}
-
-if [ "$MODE" = "opencode" ]; then
+case "$MODE" in
+opencode)
+  # HTTP Basic auth username is fixed to `opencode`: v2.6.1 hardcodes it in
+  # packages/server/src/auth.ts (the old OPENCODE_SERVER_USERNAME variable is no
+  # longer read), and v1 defaults to the same string. Only the password is env
+  # configurable, so no username variable is exported to seat panes.
+  # Pre-flight only: this proves the store is readable at launch so a locked or
+  # missing entry fails here rather than inside a seat pane. The value itself is
+  # discarded — fortress-exec re-fetches it per pane, so it never reaches the
+  # zellij session environment.
+  gopass show ai/opencode-server-pass >/dev/null || {
+    error "Could not read the server password from the secret store."
+    exit 1
+  }
   # OPENROUTER_API_KEY=$(gopass show -o ai/openrouter-api-key) || exit 1
   # OPENAI_API_KEY=$(gopass show -o ai/openai-api-key) || exit 1
   # ANTHROPIC_API_KEY=$(gopass show -o ai/anthropic-api-key) || exit 1
@@ -219,13 +240,40 @@ if [ "$MODE" = "opencode" ]; then
   fortress_write_secrets
   ok "Wrote credential directory: $FORTRESS_SECRETS_DIR (0700/0600)"
   unset OPENROUTER_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY NANOGPT_API_KEY
-fi
+  ;;
+hermes)
+  # Hermes validates and uses its own credential files under the per-project
+  # HERMES_HOME. Fetch both entries here, hand them straight to the seeder, and
+  # unset them: neither value is exported to the zellij environment or argv.
+  NANOGPT_API_KEY=$(gopass show -o ai/nanogpt-api-key) || {
+    error "Could not read the Hermes provider key from the secret store."
+    error "  Expected gopass entry: ai/nanogpt-api-key"
+    exit 1
+  }
+  HERMES_WEBAPP_PASS=$(gopass show -o ai/hermes-webapp-pass) || {
+    error "Could not read the Hermes webapp password from the secret store."
+    error "  Expected gopass entry: ai/hermes-webapp-pass"
+    unset NANOGPT_API_KEY
+    exit 1
+  }
+  if ! fortress_hermes_seed "$NANOGPT_API_KEY" "$HERMES_WEBAPP_PASS"; then
+    error "Failed to seed Hermes state under $(fortress_hermes_home "$PROJECT_ID")."
+    unset NANOGPT_API_KEY HERMES_WEBAPP_PASS
+    exit 1
+  fi
+  ok "Seeded Hermes home: $(fortress_hermes_home "$PROJECT_ID") (0700/0600)"
+  unset NANOGPT_API_KEY HERMES_WEBAPP_PASS
+  ;;
+esac
 
 # The password itself is never exported here: seat panes re-fetch it from
 # gopass themselves, so it does not land in the zellij session environment.
 export OPENCODE_VARIANT="$VARIANT"
 export OPENCODE_API="$API"
 export GOGOOSE_MODE="${GOOSE_MODE:-nanogpt}"
+if [ "$MODE" = "hermes" ]; then
+  export HERMES_VARIANT="$VARIANT"
+fi
 
 # ---------------------------------------------------------------------------
 # 7. Execution environment launch

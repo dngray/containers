@@ -1,0 +1,38 @@
+layout {
+    // 💰 Credit HUD: Borderless 1-line header at the very top
+    pane size=2 borderless=true {
+        name "Credits"
+        command "fortress-credits"
+    }
+
+    pane split_direction="vertical" {
+        // Left: Your Native Trusted Editor
+        pane name="LazyVim" size="70%" {
+            command "bash"
+            args "-c" "nvim ."
+        }
+
+        // Right: The Stacked Fortress
+        pane split_direction="horizontal" {
+            pane name="Jail" stacked=true {
+                // Tab at the top for the Hermes gateway and its live logs
+                pane name="Hermes Gateway Logs" {
+                    command "bash"
+                    args "-c" "fortress-exec hermes gateway; exec bash"
+                }
+                // Active interactive window (waits for the gateway control
+                // socket to answer identify, then starts the Hermes TUI)
+                pane name="Hermes TUI" {
+                    command "bash"
+                    args "-c" "fortress-exec hermes tui"
+                    focus true
+                }
+            }
+        }
+    }
+
+    // Modern Status Bar (Toggle with Ctrl-h)
+    pane size=1 borderless=true {
+        plugin location="zellij:status-bar"
+    }
+}

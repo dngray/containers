@@ -83,7 +83,8 @@ plan() {
     FORTRESS_HOME="$_home"
     FORTRESS_PATH="$_home/src/proj"
     OPENCODE_VARIANT="$_variant"
-    export PATH HOME FORTRESS_HOME FORTRESS_PATH OPENCODE_VARIANT
+    HERMES_VARIANT="$_variant"
+    export PATH HOME FORTRESS_HOME FORTRESS_PATH OPENCODE_VARIANT HERMES_VARIANT
     # "unset" leaves OPENCODE_API absent entirely. `set -u` distinguishes an
     # absent variable from an empty one, so exporting OPENCODE_API="" would
     # NOT reproduce a crash on an unguarded read.
@@ -124,7 +125,7 @@ BASELINE_PAIRS=(
   "--security-opt:no-new-privileges"
   "--security-opt:label=type:fortress_agent_t"
 )
-for combo in "opencode server" "opencode tui" "goose server" "goose session" "aider "; do
+for combo in "opencode server" "opencode tui" "goose server" "goose session" "hermes gateway" "hermes tui" "aider "; do
   set -- $combo
   agent=$1
   role=${2:-}
@@ -195,6 +196,25 @@ for role in server tui; do
   [ -z "$leaked" ] &&
     pass "opencode $role: no provider key in argv" ||
     fail "opencode $role: $leaked leaked into the container argv"
+done
+
+# Hermes keeps its provider key, API server key and dashboard basic-auth
+# material in 0600 files under the per-project HERMES_HOME. None of them may
+# appear in the container argv (which is also what --print-plan renders).
+for role in gateway tui; do
+  out=$(plan hermes "$role" v1 latest)
+  leaked=""
+  for key in NANOGPT_API_KEY API_SERVER_KEY HERMES_WEBAPP_PASS; do
+    case "$out" in
+    *"$key="* | *"$key"*) leaked="$key" ;;
+    esac
+  done
+  case "$out" in
+  *stubvalue*) leaked="raw gopass value" ;;
+  esac
+  [ -z "$leaked" ] &&
+    pass "hermes $role: no secret value or secret env in argv" ||
+    fail "hermes $role: $leaked leaked into the container argv"
 done
 
 # The server bind-password IS expected as a container env var: opencode has no
@@ -357,7 +377,7 @@ _nopm=$(mktemp -d)
 mkdir -p "$_nopm/src/proj" "$_nopm/bin"
 printf '#!/bin/sh\necho stubvalue\n' >"$_nopm/bin/gopass"
 chmod +x "$_nopm/bin/gopass"
-for combo in "opencode server" "opencode tui" "goose server" "goose session"; do
+for combo in "opencode server" "opencode tui" "goose server" "goose session" "hermes gateway" "hermes tui"; do
   set -- $combo
   pout=$(
     PATH="$_nopm/bin:/usr/bin:/bin" HOME="$_nopm" FORTRESS_HOME="$_nopm" \
@@ -476,15 +496,378 @@ _check_scratch() {
   check "$1: TMPDIR points at the host scratch" "$_e"
   check "$1: scratch is bind-mounted into the jail" "$_b"
 }
+h_gw=$(plan hermes gateway v1 latest)
+h_tui=$(plan hermes tui v1 latest)
+_check_hermes_scratch() {
+  # The whole host cache dir is mounted at /opt/data/.cache; TMPDIR and
+  # XDG_RUNTIME_DIR point at pre-created subdirs inside it.
+  case "$2" in *"-e TMPDIR=/opt/data/.cache/tmp"*) _e=0 ;; *) _e=1 ;; esac
+  case "$2" in
+  *"$TMP_HOME/.cache/fortress/hermes/proj:/opt/data/.cache"*) _b=0 ;;
+  *) _b=1 ;;
+  esac
+  case "$2" in *"-e XDG_RUNTIME_DIR=/opt/data/.cache/runtime"*) _r=0 ;; *) _r=1 ;; esac
+  check "$1: TMPDIR points at the host scratch" "$_e"
+  check "$1: scratch cache is bind-mounted into the jail" "$_b"
+  check "$1: XDG_RUNTIME_DIR points at the host runtime dir" "$_r"
+  check "$1: runtime dir is a subdir of the mounted cache" \
+    "$([ "$_b" -eq 0 ] && [ "$_r" -eq 0 ] && echo 0 || echo 1)"
+}
 _check_scratch "opencode server" "$sp_server"
 _check_scratch "opencode tui" "$sp_tui"
+_check_hermes_scratch "hermes gateway" "$h_gw"
+_check_hermes_scratch "hermes tui" "$h_tui"
 
 # The mount source must exist before any real launch: podman aborts on a
 # missing bind source, and the executor's own prep is what creates it.
 check "executor creates the scratch dir on the host" \
   "$([ -d "$TMP_HOME/.cache/fortress/opencode/tmp" ] && echo 0 || echo 1)"
+check "executor creates the Hermes scratch dir on the host" \
+  "$([ -d "$TMP_HOME/.cache/fortress/hermes/proj/tmp" ] && echo 0 || echo 1)"
 rm -rf "$TMP_HOME"
 unset PLAN_HOME
+
+# ---------------------------------------------------------------------------
+# 3c. Hermes seat
+# ---------------------------------------------------------------------------
+echo
+echo "Hermes seat"
+# Tags: moving upstream tags or a strict X.Y.Z version, nothing else.
+tag_ok=0
+for tag in latest stable main 0.0.1 1.2.3 10.20.30; do
+  ( . "$REPO_ROOT/lib/fortress.sh"; fortress_hermes_tag_valid "$tag" ) || tag_ok=1
+done
+check "Hermes accepts latest|stable|main and strict X.Y.Z" \
+  "$([ "$tag_ok" -eq 0 ] && echo 0 || echo 1)"
+tag_bad=0
+for tag in "" 1 1.2 1.2.3.4 v1.2.3 1.2.x 1..2 latest2 foo; do
+  if ( . "$REPO_ROOT/lib/fortress.sh"; fortress_hermes_tag_valid "$tag" ); then
+    tag_bad=1
+  fi
+done
+check "Hermes rejects malformed tags" \
+  "$([ "$tag_bad" -eq 0 ] && echo 0 || echo 1)"
+himg=$(
+  sh -c '. "$1/lib/fortress.sh"; fortress_hermes_image "$2"' _ "$REPO_ROOT" stable 2>/dev/null
+)
+check "Hermes image resolves to the upstream repo and tag" \
+  "$([ "$himg" = "docker.io/nousresearch/hermes-agent:stable" ] && echo 0 || echo 1)" \
+  "got '$himg'"
+
+hh=$(mktemp -d)
+PLAN_HOME=$hh
+hgw=$(plan hermes gateway v1 latest)
+htui=$(plan hermes tui v1 latest)
+hstable=$(plan hermes gateway v1 stable)
+hdef=$(
+  PATH="$hh/bin:/usr/bin:/bin" HOME="$hh" FORTRESS_HOME="$hh" \
+    FORTRESS_PATH="$hh/src/proj" REG_URL=registry.example \
+    env -u HERMES_VARIANT "$EXEC" hermes gateway --print-plan 2>/dev/null
+)
+
+check "Hermes defaults to the upstream :latest tag" \
+  "$(printf '%s' "$hdef" | grep -Fq 'docker.io/nousresearch/hermes-agent:latest' && echo 0 || echo 1)"
+check "Hermes honors an explicit upstream tag" \
+  "$(printf '%s' "$hstable" | grep -Fq 'docker.io/nousresearch/hermes-agent:stable' && echo 0 || echo 1)"
+check "Hermes gateway bypasses the s6 entrypoint" "$(
+  printf '%s' "$hgw" | grep -Fq -- '--entrypoint /opt/hermes/.venv/bin/hermes' &&
+    printf '%s' "$hgw" | grep -Fq 'gateway run --no-supervise' &&
+    ! printf '%s' "$hgw" | grep -Fq 'entrypoint-dispatch' &&
+    echo 0 || echo 1
+)"
+check "Hermes gateway pins HERMES_HOME and no-supervise" "$(
+  printf '%s' "$hgw" | grep -Fq -- '-e HERMES_HOME=/opt/data' &&
+    printf '%s' "$hgw" | grep -Fq -- '-e HERMES_GATEWAY_NO_SUPERVISE=1' &&
+    echo 0 || echo 1
+)"
+check "Hermes gateway mounts HERMES_HOME, cache and workspace" "$(
+  printf '%s' "$hgw" | grep -Fq "$hh/.config/fortress/hermes/proj:/opt/data" &&
+    printf '%s' "$hgw" | grep -Fq "$hh/.cache/fortress/hermes/proj:/opt/data/.cache" &&
+    printf '%s' "$hgw" | grep -Fq "$hh/src/proj:/opt/data/workspace/proj" &&
+    echo 0 || echo 1
+)"
+check "Hermes gateway is init-backed with a larger /dev/shm" "$(
+  printf '%s' "$hgw" | grep -Fq -- '--init' &&
+    printf '%s' "$hgw" | grep -Fq -- '--shm-size=1g' &&
+    echo 0 || echo 1
+)"
+check "Hermes never disables the SELinux label" "$(
+  if printf '%s\n%s' "$hgw" "$htui" | grep -Fq 'label=disable'; then echo 1; else echo 0; fi
+)"
+check "Hermes TUI waits for the control socket identify verb" "$(
+  printf '%s' "$htui" | grep -Fq -- '--tty' &&
+    printf '%s' "$htui" | grep -Fq -- '--entrypoint /bin/sh' &&
+    printf '%s' "$htui" | grep -Fq '/opt/hermes/.venv/bin/python -' &&
+    printf '%s' "$htui" | grep -Fq 'gateway.sock' &&
+    printf '%s' "$htui" | grep -Fq 'identify' &&
+    printf '%s' "$htui" | grep -Fq '/opt/hermes/.venv/bin/hermes --tui' &&
+    echo 0 || echo 1
+)"
+if PATH="$hh/bin:/usr/bin:/bin" HOME="$hh" FORTRESS_HOME="$hh" \
+  FORTRESS_PATH="$hh/src/proj" REG_URL=registry.example \
+  "$EXEC" hermes bogus --print-plan >"$hh/bad-role.err" 2>&1; then
+  hbad_role=0
+else
+  hbad_role=1
+fi
+check "Hermes rejects an unknown role" \
+  "$([ "$hbad_role" -eq 1 ] && grep -Fq 'hermes requires a role' "$hh/bad-role.err" && echo 0 || echo 1)"
+check "Hermes layout launches gateway and TUI panes" "$(
+  grep -Fq 'fortress-exec hermes gateway' "$REPO_ROOT/layouts/hermes-fortress.kdl" &&
+    grep -Fq 'fortress-exec hermes tui' "$REPO_ROOT/layouts/hermes-fortress.kdl" &&
+    echo 0 || echo 1
+)"
+hermes_portcons_ok=0
+hermes_sockrules_ok=0
+hermes_configrules_ok=0
+for ver in v1 v2; do
+  for port in 8098 8642 9120; do
+    grep -Fq "(portcon tcp $port " "$FORTRESS_DIR/selinux/$ver/selinux-fortress.ports" || hermes_portcons_ok=1
+  done
+  te="$FORTRESS_DIR/selinux/$ver/selinux-fortress.te"
+  grep -Fq 'allow fortress_agent_t fortress_config_t:sock_file' "$te" || hermes_sockrules_ok=1
+  grep -Fq 'allow fortress_agent_t fortress_cache_t:sock_file' "$te" || hermes_sockrules_ok=1
+  grep -Fq 'allow fortress_agent_t self:unix_stream_socket connectto;' "$te" || hermes_sockrules_ok=1
+  grep -Fq 'allow fortress_agent_t fortress_config_t:dir { manage_dir_perms relabelfrom relabelto };' "$te" || hermes_configrules_ok=1
+  grep -Fq 'allow fortress_agent_t fortress_config_t:file { manage_file_perms relabelfrom relabelto map ioctl };' "$te" || hermes_configrules_ok=1
+  grep -Fq 'allow fortress_agent_t fortress_config_t:lnk_file { manage_lnk_file_perms relabelfrom relabelto };' "$te" || hermes_configrules_ok=1
+done
+check "Hermes portcons cover 8098/8642/9120 in both generations" "$hermes_portcons_ok"
+check "Hermes socket rules exist in both generations" "$hermes_sockrules_ok"
+check "Hermes config dir/file/lnk relabel+link rules exist in both generations" "$hermes_configrules_ok"
+check "Hermes image helper pulls the requested upstream tag" "$(
+  hb=$(mktemp -d)
+  mkdir -p "$hb/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "$PODMAN_CALL"\n' >"$hb/bin/podman"
+  chmod +x "$hb/bin/podman"
+  PODMAN_CALL="$hb/call" PATH="$hb/bin:/usr/bin:/bin" \
+    "$FORTRESS_DIR/hermes-image.sh" pull 1.2.3 >/dev/null 2>&1
+  rc=1
+  [ "$(cat "$hb/call" 2>/dev/null)" = "pull docker.io/nousresearch/hermes-agent:1.2.3" ] && rc=0
+  if PATH="$hb/bin:/usr/bin:/bin" "$FORTRESS_DIR/hermes-image.sh" pull bogus >/dev/null 2>&1; then
+    rc=1
+  fi
+  rm -rf "$hb"
+  echo "$rc"
+)"
+rm -rf "$hh"
+unset PLAN_HOME
+
+# First-boot seeding: modes, config shape, hash, idempotency.
+seed_home=$(mktemp -d)
+if (
+  HOME="$seed_home" FORTRESS_HOME="$seed_home" \
+    FORTRESS_CONFIG="$seed_home/.config/fortress" \
+    FORTRESS_CACHE="$seed_home/.cache/fortress" \
+    PROJECT_ID=proj REL_PATH=proj \
+    bash -c '. "$1/lib/fortress.sh"; fortress_hermes_seed "ng-key-abc" "web-pass-xyz"' _ "$REPO_ROOT"
+); then
+  pass "Hermes seeder succeeds"
+else
+  fail "Hermes seeder failed"
+fi
+hc="$seed_home/.config/fortress/hermes/proj"
+hcache="$seed_home/.cache/fortress/hermes/proj"
+for pair in \
+  "$hc:700" "$hc/workspace/proj:700" "$hc/workspace:700" \
+  "$hcache:700" "$hcache/tmp:700" "$hcache/runtime:700" \
+  "$hc/.env:600" "$hc/config.yaml:600" "$hc/SOUL.md:600"; do
+  p=${pair%:*}
+  want=${pair##*:}
+  got=$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null)
+  check "Hermes seed mode $want: ${p#"$seed_home"/}" \
+    "$([ "$got" = "$want" ] && echo 0 || echo 1)" "got $got"
+done
+check "Hermes seed writes the provider key to .env" \
+  "$(grep -Fxq 'NANOGPT_API_KEY=ng-key-abc' "$hc/.env" && echo 0 || echo 1)"
+api_key=$(sed -n 's/^API_SERVER_KEY=//p' "$hc/.env" | head -1)
+case "$api_key" in
+'' | *[!0-9a-f]*) api_bad=1 ;;
+*) [ "${#api_key}" -eq 64 ] && api_bad=0 || api_bad=1 ;;
+esac
+check "Hermes seed generates a 64-hex API_SERVER_KEY" \
+  "$([ "$api_bad" -eq 0 ] && echo 0 || echo 1)"
+check "Hermes seed config pins provider, model and transport" "$(
+  grep -Fq '  default: "deepseek/deepseek-v4.1-flash"' "$hc/config.yaml" &&
+    grep -Fq '  provider: "nanogpt"' "$hc/config.yaml" &&
+    grep -Fq '    base_url: "https://api.nano-gpt.com/api/v1"' "$hc/config.yaml" &&
+    grep -Fq '    key_env: "NANOGPT_API_KEY"' "$hc/config.yaml" &&
+    grep -Fq '    transport: "chat_completions"' "$hc/config.yaml" &&
+    echo 0 || echo 1
+)"
+check "Hermes seed config pins Webapp, gateway fallback and API server ports" "$(
+  grep -Fq '  api_port: 8098' "$hc/config.yaml" &&
+    grep -Fq 'api_server:' "$hc/config.yaml" &&
+    grep -Fq '    port: 8642' "$hc/config.yaml" &&
+    grep -Fq 'host: "127.0.0.1"' "$hc/config.yaml" &&
+    grep -Fq 'host: "0.0.0.0"' "$hc/config.yaml" &&
+    grep -Fq '  port: 9120' "$hc/config.yaml" &&
+    echo 0 || echo 1
+)"
+check "Hermes seed config enables the API server platform" "$(
+  awk '/^platforms:/ {p=1; next} p && /^[^ ]/ {p=0} p' "$hc/config.yaml" |
+    grep -Fq 'enabled: true' && echo 0 || echo 1
+)"
+check "Hermes seed config stores dashboard basic auth for fortress" "$(
+  grep -Fq 'username: "fortress"' "$hc/config.yaml" &&
+    grep -Fq "password_hash: 'scrypt\$16384\$8\$1\$" "$hc/config.yaml" &&
+    echo 0 || echo 1
+)"
+dash_secret=$(sed -n 's/^    secret: "\(.*\)"$/\1/p' "$hc/config.yaml" | head -1)
+case "$dash_secret" in
+'' | *[!0-9a-f]*) dash_bad=1 ;;
+*) [ "${#dash_secret}" -eq 64 ] && dash_bad=0 || dash_bad=1 ;;
+esac
+check "Hermes seed generates a 32-byte dashboard secret" \
+  "$([ "$dash_bad" -eq 0 ] && echo 0 || echo 1)"
+if command -v python3 >/dev/null 2>&1; then
+  if python3 - "$hc/config.yaml" <<'PY'
+import base64, hashlib, re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"password_hash: '([^']+)'", text)
+assert m and "web-pass-xyz" not in text
+scheme, n, r, p, salt_b64, dk_b64 = m.group(1).split("$")
+assert scheme == "scrypt"
+actual = hashlib.scrypt(
+    b"web-pass-xyz",
+    salt=base64.b64decode(salt_b64),
+    n=int(n), r=int(r), p=int(p),
+    dklen=len(base64.b64decode(dk_b64)),
+    maxmem=0,
+)
+assert actual == base64.b64decode(dk_b64)
+PY
+  then
+    pass "Hermes seed stores a verifiable scrypt hash (no plaintext)"
+  else
+    fail "Hermes seed scrypt hash does not verify"
+  fi
+else
+  check "Hermes seed falls back to plaintext without python3" \
+    "$(grep -Fq "password: 'web-pass-xyz'" "$hc/config.yaml" && echo 0 || echo 1)"
+fi
+
+old_cfg=$(cat "$hc/config.yaml")
+(
+  HOME="$seed_home" FORTRESS_HOME="$seed_home" \
+    FORTRESS_CONFIG="$seed_home/.config/fortress" \
+    FORTRESS_CACHE="$seed_home/.cache/fortress" \
+    PROJECT_ID=proj REL_PATH=proj \
+    bash -c '. "$1/lib/fortress.sh"; fortress_hermes_seed "ng-key-new" "web-pass-new"' _ "$REPO_ROOT"
+)
+new_api=$(sed -n 's/^API_SERVER_KEY=//p' "$hc/.env" | head -1)
+check "Hermes re-seed preserves API_SERVER_KEY" \
+  "$([ "$new_api" = "$api_key" ] && echo 0 || echo 1)"
+check "Hermes re-seed refreshes the provider key" "$(
+  grep -Fxq 'NANOGPT_API_KEY=ng-key-new' "$hc/.env" &&
+    ! grep -Fq 'ng-key-abc' "$hc/.env" &&
+    echo 0 || echo 1
+)"
+check "Hermes re-seed preserves config.yaml (hash and secret)" \
+  "$([ "$(cat "$hc/config.yaml")" = "$old_cfg" ] && echo 0 || echo 1)"
+check "Hermes re-seed keeps .env mode at 0600" \
+  "$([ "$(stat -c '%a' "$hc/.env" 2>/dev/null || stat -f '%Lp' "$hc/.env")" = "600" ] && echo 0 || echo 1)"
+
+# Planted symlinks in the agent-writable HERMES_HOME must not redirect the
+# host seeder to host files (.env -> arbitrary file would otherwise be read
+# back into the container, config/SOUL would chmod the target).
+printf 'HOST_SECRET_SENTINEL\n' >"$seed_home/host-secret"
+secret_mode=$(stat -c '%a' "$seed_home/host-secret" 2>/dev/null || stat -f '%Lp' "$seed_home/host-secret")
+rm -f "$hc/.env" "$hc/config.yaml" "$hc/SOUL.md"
+ln -s "$seed_home/host-secret" "$hc/.env"
+ln -s "$seed_home/host-secret" "$hc/config.yaml"
+ln -s "$seed_home/host-secret" "$hc/SOUL.md"
+(
+  HOME="$seed_home" FORTRESS_HOME="$seed_home" \
+    FORTRESS_CONFIG="$seed_home/.config/fortress" \
+    FORTRESS_CACHE="$seed_home/.cache/fortress" \
+    PROJECT_ID=proj REL_PATH=proj \
+    bash -c '. "$1/lib/fortress.sh"; fortress_hermes_seed "ng-key-sym" "web-pass-sym"' _ "$REPO_ROOT"
+)
+check "Hermes seeder replaces planted symlinks without touching targets" "$(
+  [ ! -L "$hc/.env" ] && [ ! -L "$hc/config.yaml" ] && [ ! -L "$hc/SOUL.md" ] &&
+    [ "$(cat "$seed_home/host-secret")" = "HOST_SECRET_SENTINEL" ] &&
+    [ "$(stat -c '%a' "$seed_home/host-secret" 2>/dev/null || stat -f '%Lp' "$seed_home/host-secret")" = "$secret_mode" ] &&
+    ! grep -Rq 'HOST_SECRET_SENTINEL' "$hc" &&
+    grep -Fxq 'NANOGPT_API_KEY=ng-key-sym' "$hc/.env" &&
+    echo 0 || echo 1
+)"
+rm -rf "$seed_home"
+
+# Host launcher integration: pod publish scoped to hermes, seeded home, and
+# secrets never exported into the zellij environment or podman argv.
+lh=$(mktemp -d)
+mkdir -p "$lh/src/proj" "$lh/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$PODMAN_LOG"\nexit 0\n' >"$lh/bin/podman"
+printf '#!/bin/sh\ncase "$*" in *nanogpt-api-key*) echo launch-ng-key ;; *hermes-webapp-pass*) echo launch-web-pass ;; *) echo stubvalue ;; esac\n' >"$lh/bin/gopass"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$ZELLIJ_ARGS"\nenv > "$ZELLIJ_ENV_DUMP"\nexit 0\n' >"$lh/bin/zellij"
+chmod +x "$lh/bin/podman" "$lh/bin/gopass" "$lh/bin/zellij"
+if PODMAN_LOG="$lh/podman.log" ZELLIJ_ARGS="$lh/zellij.args" ZELLIJ_ENV_DUMP="$lh/zellij.env" \
+  PATH="$lh/bin:/usr/bin:/bin" HOME="$lh" FORTRESS_HOME="$lh" \
+  "$FORTRESS_DIR/fortress" "$lh/src/proj" hermes stable >"$lh/out" 2>"$lh/err"; then
+  pass "fortress launches the hermes seat"
+else
+  fail "fortress hermes launch failed" "$(tail -5 "$lh/err" 2>/dev/null | tr '\n' ' ')"
+fi
+check "hermes pod publishes the webapp on host loopback only" "$(
+  grep -F 'pod create' "$lh/podman.log" 2>/dev/null |
+    grep -Fq -- '-p 127.0.0.1:9120:9120' && echo 0 || echo 1
+)"
+check "hermes launch selects the hermes layout and exports HERMES_VARIANT" "$(
+  grep -Fq 'hermes-fortress.kdl' "$lh/zellij.args" &&
+    grep -Fxq 'HERMES_VARIANT=stable' "$lh/zellij.env" &&
+    echo 0 || echo 1
+)"
+check "hermes launch seeds HERMES_HOME before starting zellij" "$(
+  grep -Fxq 'NANOGPT_API_KEY=launch-ng-key' "$lh/.config/fortress/hermes/proj/.env" &&
+    echo 0 || echo 1
+)"
+check "hermes launcher passes no secret to podman or zellij env" "$(
+  if grep -Fq -e 'launch-ng-key' -e 'launch-web-pass' "$lh/podman.log" "$lh/zellij.env" 2>/dev/null ||
+    grep -Eq '^(NANOGPT_API_KEY|HERMES_WEBAPP_PASS|API_SERVER_KEY)=' "$lh/zellij.env"; then
+    echo 1
+  else
+    echo 0
+  fi
+)"
+if grep -Fq 'password_hash:' "$lh/.config/fortress/hermes/proj/config.yaml"; then
+  check "hermes launcher stores a hash, not the plaintext password" \
+    "$(grep -Fq 'launch-web-pass' "$lh/.config/fortress/hermes/proj/config.yaml" && echo 1 || echo 0)"
+fi
+
+# Invalid hermes tags must fail before any pod or credentials are touched.
+: >"$lh/podman.log"
+if PODMAN_LOG="$lh/podman.log" ZELLIJ_ARGS="$lh/zellij.args" ZELLIJ_ENV_DUMP="$lh/zellij.env" \
+  PATH="$lh/bin:/usr/bin:/bin" HOME="$lh" FORTRESS_HOME="$lh" \
+  "$FORTRESS_DIR/fortress" "$lh/src/proj" hermes bogus >"$lh/bad.err" 2>&1; then
+  bad_rc=0
+else
+  bad_rc=1
+fi
+check "fortress rejects an invalid hermes tag" \
+  "$([ "$bad_rc" -eq 1 ] && grep -Fq 'Invalid Hermes image tag' "$lh/bad.err" && echo 0 || echo 1)"
+check "invalid hermes tag creates no pod" \
+  "$([ ! -s "$lh/podman.log" ] && echo 0 || echo 1)"
+
+# Non-hermes modes keep the pod private (no webapp port publish).
+: >"$lh/podman.log"
+if PODMAN_LOG="$lh/podman.log" ZELLIJ_ARGS="$lh/zellij.args" ZELLIJ_ENV_DUMP="$lh/zellij.env" \
+  PATH="$lh/bin:/usr/bin:/bin" HOME="$lh" FORTRESS_HOME="$lh" \
+  XDG_RUNTIME_DIR="$lh/run" \
+  "$FORTRESS_DIR/fortress" "$lh/src/proj" opencode latest v1 >/dev/null 2>"$lh/oc.err"; then
+  oc_rc=0
+else
+  oc_rc=1
+fi
+check "opencode pod create remains unpublished" \
+  "$(if [ "$oc_rc" -eq 0 ] &&
+    grep -Fq 'pod create' "$lh/podman.log" &&
+    ! grep -F 'pod create' "$lh/podman.log" | grep -Fq -- '-p '; then
+    echo 0
+  else
+    echo 1
+  fi)"
+rm -rf "$lh"
 
 # ---------------------------------------------------------------------------
 # 3b. opencode v2 config shape and pinned defaults
@@ -670,6 +1053,11 @@ if grep -Eq '^[[:space:]]*export .*(OPENCODE_SERVER_USERNAME|FORTRESS_SERVER_USE
   fail "fortress exports a username override" "v2.6.1 hardcodes username opencode"
 else
   pass "fortress exports no username override"
+fi
+if grep -Eq '^[[:space:]]*export .*(HERMES_WEBAPP_PASS|API_SERVER_KEY)' "$FORTRESS_DIR/fortress"; then
+  fail "fortress exports a Hermes secret" "grep found an export line"
+else
+  pass "fortress exports no Hermes secret"
 fi
 
 # ---------------------------------------------------------------------------

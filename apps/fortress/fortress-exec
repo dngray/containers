@@ -2,7 +2,7 @@
 # apps/fortress/fortress-exec — in-pane seat executor.
 #
 # Role-named argv:  fortress-exec <agent> <role> [args...]
-#   opencode server|tui   goose server|session   aider
+#   opencode server|tui   goose server|session   hermes gateway|tui   aider
 #
 # Holds the security baseline and the final podman run; each
 # apps/fortress/agents/<agent>.sh contributes only its image, mounts, env, and
@@ -18,7 +18,7 @@ CUR_GID=$(id -g)
 TARGET_PATH=$(realpath "${FORTRESS_PATH:-$FORTRESS_HOME/src}")
 AGENT=${1:-}
 [ -n "$AGENT" ] || {
-  echo "fortress-exec: missing agent (aider|goose|opencode)" >&2
+  echo "fortress-exec: missing agent (aider|goose|opencode|hermes)" >&2
   exit 2
 }
 # opencode/goose are role-named ("<agent> <role> [args...]"); aider is not

@@ -7,13 +7,14 @@ Just the containers I use.
 ```
 apps/          per-service scripts (aerc, crowdin, davmail, goose, imapfilter,
                neovim, opencode, sillytavern, snapclient, tftp) — the `just`
-               recipes call these
+               recipes call these; fortress seats live in `apps/fortress/`
+               (see `apps/fortress/readme.md`)
 bin/           repo-side tooling (code-fortress, ai-secure, build-selinux,
                create-rpm, debian-build-neovim)
 build/         build context directories (Containerfiles, SELinux sources)
 compose/       Docker Compose stacks (traefik, vaultwarden, syncthing, flexo, …)
 gvisor/        gVisor runsc runtime
-layouts/       zellij layouts for code-fortress (aider/opencode/goose)
+layouts/       zellij layouts for code-fortress (aider/opencode/goose/hermes)
 lib/           shared bootstrap library (lib/cli.sh: colors, env policy, helpers)
 systemd/       quadlet unit templates
 ```
@@ -26,7 +27,7 @@ repo; it injects `bin/` onto PATH so `ai-secure` resolves inside the fortress.
 ### Launching a fortress
 
 ```
-code-fortress <path> [aider|opencode|goose] [latest|full-binary|basic-binary] [v1|v2]
+code-fortress <path> [aider|opencode|goose|hermes] [variant-or-tag] [v1|v2]
 ```
 
 The last three are optional; `opencode`, `latest` and `v2` are the defaults, so
@@ -35,6 +36,10 @@ opencode-only, and the API generation is a separate axis that selects the
 config, the SELinux policy, the port and the launcher wiring — it does not
 change the image variant. Both can also come from the environment
 (`OPENCODE_VARIANT`, `OPENCODE_API`), with the argument taking precedence.
+For `hermes`, the third argument is the upstream image tag
+(`latest|stable|main|X.Y.Z`, default `latest`) and the image is pulled rather
+than built; see `apps/fortress/readme.md` for its layout, mounts, ports and
+gopass entries.
 
 `v2` is the current generation and the default; `v1` stays selectable for a
 legacy seat. The launcher probes for the selected generation's image before it
