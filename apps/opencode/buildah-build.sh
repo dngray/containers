@@ -765,7 +765,7 @@ EOF
     export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
     curl --proto '=https' --tlsv1.3 -sSf https://sh.rustup.rs |
       sh -s -- -y --no-modify-path --default-toolchain none
-    # The installer puts rustup in $CARGO_HOME/bin, which this layer has
+    # The installer puts rustup in \$CARGO_HOME/bin, which this layer has
     # overridden to /root/.cargo. Check there first, then fall back to the
     # conventional paths, so a future move of the installer's target does not
     # fail the build for a path guess.
