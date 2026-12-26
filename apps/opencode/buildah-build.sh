@@ -169,8 +169,8 @@ PY_CERT_ID="hugo@python.org"
 PY_OIDC_ISSUER="https://github.com/login/oauth"
 
 PGVER="${PGVECTOR_VERSION:-1.0.0}"
-HADOLINT_VERSION="${HADOLINT_VERSION:-v2.16.1}"
-GOMPLATE_VERSION="${GOMPLATE_VERSION:-v5.3.1}"
+HADOLINT_VERSION="${HADOLINT_VERSION:-v2.17.0}"
+GOMPLATE_VERSION="${GOMPLATE_VERSION:-v5.3.3}"
 # age, age-keygen and age-plugin-batchpass all live in the ONE module
 # filippo.io/age -- the plugin is cmd/age-plugin-batchpass inside the same
 # repo/tag, not a separate module -- so a single pin covers all three and
@@ -248,7 +248,7 @@ v1)
   OC_CHANNEL="prod"
   ;;
 v2)
-  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.3}"
+  OC_DEFAULT_VERSION="${OC_DEFAULT_VERSION:-2.6.7}"
   # MUST be a channel whose defaultPort() is 0xc0de (49374). service-config.ts
   # returns 0xc0de only for latest|dev|beta|next and otherwise HASHES the
   # channel name into 10000-59999, so baking v1's "prod" here would silently
